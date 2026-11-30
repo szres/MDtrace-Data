@@ -8,6 +8,7 @@ readings near the routes. The collector is [szres/MDtrace](https://github.com/sz
 
 | Event | Dates | Missions | Folder |
 |---|---|---|---|
+| MD 2026 Shanghai (上海) | 29 November 2026 (collected 28–30 November) | 18 | [`events/md2026-shanghai/`](events/md2026-shanghai/) |
 | MD 2026 Zhuhai (珠海) | 6–8 November 2026 | 18 | [`events/md2026-zhuhai/`](events/md2026-zhuhai/) |
 
 The dashboard is plain HTML, CSS and JavaScript with no build step. Everything it shows is computed
@@ -167,6 +168,7 @@ The dataset and dashboard are licensed under
 
 | 活动 | 日期 | 任务数 | 目录 |
 |---|---|---|---|
+| MD 2026 上海 | 2026 年 11 月 29 日（采集 11 月 28–30 日） | 18 | [`events/md2026-shanghai/`](events/md2026-shanghai/) |
 | MD 2026 珠海 | 2026 年 11 月 6–8 日 | 18 | [`events/md2026-zhuhai/`](events/md2026-zhuhai/) |
 
 看板是纯 HTML、CSS 和 JavaScript，不需要构建。页面内容全部在浏览器中由上面列出的文件计算得出，你可以：
