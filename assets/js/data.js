@@ -3,6 +3,9 @@
 
 export const HOUR = 3600;
 const DAY = 86400;
+// Intel serves each mission's counters from a cache that refreshes about once an hour.
+const REFRESH_PERIOD = HOUR;
+const REFRESH_GAP = 1.5 * REFRESH_PERIOD;
 
 // Each event names its IANA time zone. Offsets come from Intl, so zones with half-hour offsets or
 // daylight saving work too; formatters are cached because the charts ask for thousands of offsets.
@@ -178,9 +181,11 @@ export function buildModel({ runs, snapshots, failures = [], weatherHours = [], 
   const counts = missionList.map(() => new Array(n).fill(null));
   const ratings = missionList.map(() => new Array(n).fill(null));
   const durations = missionList.map(() => new Array(n).fill(null));
-  const last = missionList.map(() => ({ count: null, rating: null, duration: null }));
+  const readings = missionList.map(() => new Array(n).fill(null));
+  const last = missionList.map(() => ({ count: null, rating: null, duration: null, reading: null }));
   plotted.forEach((run, i) => {
     for (const s of byRun.get(run.id)) {
+      last[s.k].reading = `${s.count} ${s.rating} ${s.duration}`;
       last[s.k].count = s.count;
       // Intel reports 0% until a mission's first rating arrives; later zeros are real.
       if (s.rating > 0 || last[s.k].rating !== null) last[s.k].rating = s.rating;
@@ -190,9 +195,31 @@ export function buildModel({ runs, snapshots, failures = [], weatherHours = [], 
       counts[k][i] = v.count;
       ratings[k][i] = v.rating;
       durations[k][i] = v.duration;
+      readings[k][i] = v.reading;
     });
   });
   const total = times.map((_, i) => counts.reduce((sum, c) => sum + (c[i] ?? 0), 0));
+
+  const refreshes = readings.map((r) => refreshPoints(times, r));
+  const throughRefreshes = (series, k) => {
+    const line = new Array(n).fill(null);
+    for (const i of refreshes[k]) line[i] = series[i];
+    return line;
+  };
+  const countLines = counts.map(throughRefreshes);
+  const ratingLines = ratings.map(throughRefreshes);
+  const totalLine = new Array(n).fill(0);
+  refreshes.forEach((points, k) => {
+    const c = counts[k];
+    let j = 0;
+    times.forEach((t, i) => {
+      while (j + 1 < points.length && times[points[j + 1]] <= t) j++;
+      const a = points[j];
+      if (a === undefined || t < times[a]) return;
+      const b = points[j + 1];
+      totalLine[i] += b === undefined ? c[a] : c[a] + ((c[b] - c[a]) * (t - times[a])) / (times[b] - times[a]);
+    });
+  });
 
   // Completions added per hour, attributed to the hour of the run that first saw them.
   const hourStarts = [];
@@ -231,6 +258,9 @@ export function buildModel({ runs, snapshots, failures = [], weatherHours = [], 
     ratings,
     durations,
     total,
+    countLines,
+    ratingLines,
+    totalLine: totalLine.map(Math.round),
     hours: { starts: hourStarts, total: hourly, byMission: hourlyByMission },
     weatherHours: weatherHours.map((w) => ({
       t: seconds(w.hour_start),
@@ -252,6 +282,31 @@ export function buildModel({ runs, snapshots, failures = [], weatherHours = [], 
     // The default view starts an hour before the first completion, skipping the quiet lead-in.
     extent: { from: Math.max(times[0], localHourStart(timeZone, firstActivity) - HOUR), to: times[n - 1] },
   };
+}
+
+// refreshPoints returns the indices a mission's line is drawn through. The raw readings form a
+// staircase because Intel refreshes each mission about once an hour, so the line joins the first
+// reading and every reading where any of the mission's counters changed (readings[i] is null before
+// the first reading). A gap of more than one and a half periods between two changes held a refresh
+// that changed nothing, so the reading one period before the later change, which still shows the
+// old value, is kept too; for the same reason the last reading is kept once the counters have been
+// still that long.
+export function refreshPoints(times, readings) {
+  const points = [];
+  let previous = null;
+  for (let i = 0; i < readings.length; i++) {
+    if (readings[i] === null || readings[i] === previous) continue;
+    const change = points.at(-1);
+    if (change !== undefined && times[i] - times[change] >= REFRESH_GAP) {
+      const unchanged = indexAtOrBefore(times, times[i] - REFRESH_PERIOD);
+      if (unchanged > change) points.push(unchanged);
+    }
+    points.push(i);
+    previous = readings[i];
+  }
+  const end = readings.length - 1;
+  if (points.length > 0 && times[end] - times[points.at(-1)] >= REFRESH_GAP) points.push(end);
+  return points;
 }
 
 // indexAtOrBefore returns the last index whose time is <= t, or -1.

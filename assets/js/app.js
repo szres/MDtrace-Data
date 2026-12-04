@@ -387,8 +387,9 @@ function timePlot(body, { height, x, series, yRange, yFormat, tooltipFor, draw }
   return plot;
 }
 
-const lineSeries = (label, data, color, width = 2) => ({
-  label, data, stroke: color, width, spanGaps: false, points: { show: false },
+// Lines through Intel's refresh points have nulls between the points, which spanGaps joins.
+const lineSeries = (label, data, color, width = 2, spanGaps = false) => ({
+  label, data, stroke: color, width, spanGaps, points: { show: false },
 });
 const barSeries = (label, data, color) => ({
   label, data, fill: color, stroke: color, width: 0, points: { show: false },
@@ -438,15 +439,15 @@ function totalPanel() {
     mount: () => timePlot(p.body, {
       height: 260,
       x: model.times,
-      series: [lineSeries(t("panelTotal"), model.total, colors.series[0], 2)],
+      series: [lineSeries(t("panelTotal"), model.totalLine, colors.series[0], 2)],
       yRange: (u, min, max) => [0, Math.max(10, max * 1.12)],
       yFormat: (v) => fmtNum(v),
-      tooltipFor: (i) => ({ title: fmtDayTime(model.times[i]), rows: [{ color: colors.series[0], value: fmtNum(model.total[i]), name: t("panelTotal") }] }),
+      tooltipFor: (i) => ({ title: fmtDayTime(model.times[i]), rows: [{ color: colors.series[0], value: fmtNum(model.totalLine[i]), name: t("panelTotal") }] }),
       draw: (u, c) => {
-        const i = lastIndexIn(model.times, model.total, state.to);
+        const i = lastIndexIn(model.times, model.totalLine, state.to);
         if (i < 0) return;
-        canvasLabel(u, c, fmtNum(model.total[i]), u.valToPos(model.times[i], "x", true) - 6 * uPlot.pxRatio,
-          u.valToPos(model.total[i], "y", true) - 6 * uPlot.pxRatio);
+        canvasLabel(u, c, fmtNum(model.totalLine[i]), u.valToPos(model.times[i], "x", true) - 6 * uPlot.pxRatio,
+          u.valToPos(model.totalLine[i], "y", true) - 6 * uPlot.pxRatio);
       },
     }),
   };
@@ -479,7 +480,8 @@ function hourlyPanel(summary) {
 }
 
 // Per-mission charts: every mission in grey for context, focused missions in their colour on top.
-function missionSeriesPanel(summary, { title, info, values, yRange, format, inspectHeader }) {
+// The lines join Intel's refresh points; the tooltip and the table show the reading at each run.
+function missionSeriesPanel(summary, { title, info, values, lines, yRange, format, inspectHeader }) {
   const p = panel({
     title, info, span: 12,
     inspect: () => {
@@ -494,7 +496,7 @@ function missionSeriesPanel(summary, { title, info, values, yRange, format, insp
   const order = model.missions.map((_, k) => k).sort((a, b) => (focusSlot(a) !== undefined) - (focusSlot(b) !== undefined));
   const series = order.map((k) => {
     const slot = focusSlot(k);
-    return lineSeries(missionLabel(model.missions[k]), values[k], slot === undefined ? colors.context : colors.series[slot], slot === undefined ? 1 : 2);
+    return lineSeries(missionLabel(model.missions[k]), lines[k], slot === undefined ? colors.context : colors.series[slot], slot === undefined ? 1 : 2, true);
   });
   for (const f of [...state.focus].sort((a, b) => a.slot - b.slot)) {
     p.legend.append(el("span", {}, el("span", { class: "line", style: { color: colors.series[f.slot] } }), missionLabel(model.missions[f.k])));
@@ -519,12 +521,12 @@ function missionSeriesPanel(summary, { title, info, values, yRange, format, insp
       }),
       draw: (u, c) => {
         const labels = state.focus.flatMap((f) => {
-          const i = lastIndexIn(model.times, values[f.k], state.to);
+          const i = lastIndexIn(model.times, lines[f.k], state.to);
           if (i < 0) return [];
           return [{
-            text: `#${String(model.missions[f.k].order).padStart(2, "0")} ${format(values[f.k][i])}`,
+            text: `#${String(model.missions[f.k].order).padStart(2, "0")} ${format(lines[f.k][i])}`,
             x: u.valToPos(model.times[i], "x", true) - 6 * uPlot.pxRatio,
-            y: u.valToPos(values[f.k][i], "y", true) - 4 * uPlot.pxRatio,
+            y: u.valToPos(lines[f.k][i], "y", true) - 4 * uPlot.pxRatio,
           }];
         });
         for (const label of separateLabels(labels, 15 * uPlot.pxRatio)) canvasLabel(u, c, label.text, label.x, label.y);
@@ -1047,11 +1049,11 @@ function render() {
     totalPanel(),
     hourlyPanel(summary),
     missionSeriesPanel(summary, {
-      title: t("panelMissions"), info: t("panelMissionsInfo"), values: model.counts,
+      title: t("panelMissions"), info: t("panelMissionsInfo"), values: model.counts, lines: model.countLines,
       yRange: (u, min, max) => [0, Math.max(10, max * 1.1)], format: (v) => fmtNum(v),
     }),
     missionSeriesPanel(summary, {
-      title: t("panelRatings"), info: t("panelRatingsInfo"), values: model.ratings,
+      title: t("panelRatings"), info: t("panelRatingsInfo"), values: model.ratings, lines: model.ratingLines,
       yRange: () => [0, 100], format: (v) => fmtPct(v, 0),
     }),
     pacePanel(summary, current.geo ? 14 : 24),

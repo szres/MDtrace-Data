@@ -11,6 +11,7 @@ import {
   localMidnight,
   offsetLabel,
   parseCSV,
+  refreshPoints,
   runStatus,
   summarize,
   toCSV,
@@ -72,6 +73,40 @@ test("buildModel orders missions and carries values across missing readings", ()
   assert.deepEqual(m.ratings[0], [null, 80, 0]);
   assert.deepEqual(m.ratings[1], [null, null, 50]);
   assert.equal(m.missions[0].author, "NIA");
+});
+
+test("refreshPoints joins the readings where Intel's cached counters changed", () => {
+  const every5min = (n) => Array.from({ length: n }, (_, i) => i * 300);
+  // Hourly refreshes: one point per change.
+  const hourly = Array.from({ length: 30 }, (_, i) => (i < 12 ? "0" : i < 24 ? "10" : "20"));
+  assert.deepEqual(refreshPoints(every5min(30), hourly), [0, 12, 24]);
+  // A change 150 min after the last one keeps the reading an hour earlier, which still shows the
+  // old value; counters still for 100 min keep the last reading.
+  const quiet = Array.from({ length: 51 }, (_, i) => (i < 30 ? "0" : "7"));
+  assert.deepEqual(refreshPoints(every5min(51), quiet), [0, 18, 30, 50]);
+  // Readings missing before a mission's first one are skipped; sparse runs add no duplicate point.
+  assert.deepEqual(refreshPoints(every5min(4), [null, null, "1", "1"]), [2]);
+  assert.deepEqual(refreshPoints([0, 1800, 7500], ["0", "5", "9"]), [0, 1, 2]);
+  assert.deepEqual(refreshPoints([], []), []);
+});
+
+test("buildModel draws counts, ratings and the total through refresh points", () => {
+  const t0 = Date.parse("2026-11-07T01:00:00Z");
+  const iso = (i) => new Date(t0 + i * 300_000).toISOString();
+  const runs = Array.from({ length: 25 }, (_, i) => run(i + 1, iso(i)));
+  const snapshots = runs.flatMap((_, i) => [
+    snap(i + 1, "a", i < 12 ? 0 : i < 24 ? 10 : 20, i < 12 ? 0 : 900000),
+    snap(i + 1, "b", 3),
+  ]);
+  const m = buildModel({ timeZone: "Asia/Shanghai", missions, runs, snapshots });
+  const only = (n, entries) => Array.from({ length: n }, (_, i) => (i in entries ? entries[i] : null));
+  assert.deepEqual(m.countLines[0], only(25, { 0: 0, 12: 10, 24: 20 }));
+  assert.deepEqual(m.ratingLines[0], only(25, { 12: 90, 24: 90 }));
+  assert.deepEqual(m.countLines[1], only(25, { 0: 3, 24: 3 }), "a still mission keeps its last reading");
+  assert.equal(m.totalLine[6], 8, "0 to 10 halfway, plus 3");
+  assert.equal(m.totalLine[18], 18);
+  assert.equal(m.total[18], 13, "the readings themselves are unchanged");
+  assert.equal(m.totalLine[24], m.total[24]);
 });
 
 test("hourly completions fill empty hours", () => {
