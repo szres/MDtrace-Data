@@ -1,6 +1,18 @@
 {
   "events": [
     {
+      "slug": "md2026-guangzhou",
+      "name": {
+        "en": "MD 2026 Guangzhou",
+        "zh": "MD 2026 广州"
+      },
+      "timezone": "Asia/Shanghai",
+      "start": "2026-12-04T08:31:22Z",
+      "end": "2026-12-07T06:00:05Z",
+      "missions": 24,
+      "geo": true
+    },
+    {
       "slug": "md2026-shanghai",
       "name": {
         "en": "MD 2026 Shanghai",

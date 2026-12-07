@@ -1,0 +1,13 @@
+run_id,mission_guid,error,failed_at
+47,7752914720ba436f9a0cb6d5187145a3.1c,"intel returned zeroed stats (completed 0 after 4); reading skipped",2026-12-04T12:11:07Z
+48,7752914720ba436f9a0cb6d5187145a3.1c,"intel returned zeroed stats (completed 0 after 4); reading skipped",2026-12-04T12:16:07Z
+49,7752914720ba436f9a0cb6d5187145a3.1c,"intel returned zeroed stats (completed 0 after 4); reading skipped",2026-12-04T12:21:06Z
+50,7752914720ba436f9a0cb6d5187145a3.1c,"intel returned zeroed stats (completed 0 after 4); reading skipped",2026-12-04T12:26:07Z
+51,7752914720ba436f9a0cb6d5187145a3.1c,"intel returned zeroed stats (completed 0 after 4); reading skipped",2026-12-04T12:31:05Z
+52,7752914720ba436f9a0cb6d5187145a3.1c,"intel returned zeroed stats (completed 0 after 4); reading skipped",2026-12-04T12:36:06Z
+53,7752914720ba436f9a0cb6d5187145a3.1c,"intel returned zeroed stats (completed 0 after 4); reading skipped",2026-12-04T12:41:08Z
+54,7752914720ba436f9a0cb6d5187145a3.1c,"intel returned zeroed stats (completed 0 after 4); reading skipped",2026-12-04T12:46:06Z
+55,7752914720ba436f9a0cb6d5187145a3.1c,"intel returned zeroed stats (completed 0 after 4); reading skipped",2026-12-04T12:51:07Z
+56,7752914720ba436f9a0cb6d5187145a3.1c,"intel returned zeroed stats (completed 0 after 4); reading skipped",2026-12-04T12:56:07Z
+57,7752914720ba436f9a0cb6d5187145a3.1c,"intel returned zeroed stats (completed 0 after 4); reading skipped",2026-12-04T13:01:07Z
+58,7752914720ba436f9a0cb6d5187145a3.1c,"intel returned zeroed stats (completed 0 after 4); reading skipped",2026-12-04T13:06:06Z

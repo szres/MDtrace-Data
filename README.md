@@ -8,6 +8,7 @@ readings near the routes. The collector is [szres/MDtrace](https://github.com/sz
 
 | Event | Dates | Missions | Folder |
 |---|---|---|---|
+| MD 2026 Guangzhou (广州) | 6 December 2026 (collected 4–7 December) | 24 | [`events/md2026-guangzhou/`](events/md2026-guangzhou/) |
 | MD 2026 Shanghai (上海) | 29 November 2026 (collected 28–30 November) | 18 | [`events/md2026-shanghai/`](events/md2026-shanghai/) |
 | MD 2026 Zhuhai (珠海) | 6–8 November 2026 | 18 | [`events/md2026-zhuhai/`](events/md2026-zhuhai/) |
 
@@ -168,6 +169,7 @@ The dataset and dashboard are licensed under
 
 | 活动 | 日期 | 任务数 | 目录 |
 |---|---|---|---|
+| MD 2026 广州 | 2026 年 12 月 6 日（采集 12 月 4–7 日） | 24 | [`events/md2026-guangzhou/`](events/md2026-guangzhou/) |
 | MD 2026 上海 | 2026 年 11 月 29 日（采集 11 月 28–30 日） | 18 | [`events/md2026-shanghai/`](events/md2026-shanghai/) |
 | MD 2026 珠海 | 2026 年 11 月 6–8 日 | 18 | [`events/md2026-zhuhai/`](events/md2026-zhuhai/) |
 
