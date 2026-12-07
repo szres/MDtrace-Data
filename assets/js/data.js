@@ -346,21 +346,77 @@ export function resample(times, series, grid) {
   });
 }
 
-// compareEvent sums up one event for the Mission Day comparison: completions before, on and
-// after the day, the busiest hour, the mean final rating and the two lowest-rated missions.
-// Hours are counted from the start of the Mission Day.
-export function compareEvent(model, start) {
+// routeLengthKm is the great-circle length of a route polyline of [lat, lng] points.
+export function routeLengthKm(points) {
+  const rad = Math.PI / 180;
+  let km = 0;
+  for (let i = 1; i < points.length; i++) {
+    const [lat1, lng1] = points[i - 1];
+    const [lat2, lng2] = points[i];
+    const a = Math.sin(((lat2 - lat1) * rad) / 2) ** 2
+      + Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(((lng2 - lng1) * rad) / 2) ** 2;
+    km += 2 * 6371.0088 * Math.asin(Math.sqrt(a));
+  }
+  return km;
+}
+
+const sum = (values) => values.reduce((total, v) => total + v, 0);
+const mean = (values) => (values.length ? sum(values) / values.length : null);
+function median(values) {
+  const v = [...values].sort((a, b) => a - b);
+  if (v.length === 0) return null;
+  const mid = Math.floor(v.length / 2);
+  return v.length % 2 ? v[mid] : (v[mid - 1] + v[mid]) / 2;
+}
+// pearson is the correlation of two equally long lists, or null when it is undefined.
+function pearson(xs, ys) {
+  if (xs.length < 3) return null;
+  const mx = mean(xs);
+  const my = mean(ys);
+  const cov = sum(xs.map((x, i) => (x - mx) * (ys[i] - my)));
+  const vx = sum(xs.map((x) => (x - mx) ** 2));
+  const vy = sum(ys.map((y) => (y - my) ** 2));
+  return vx > 0 && vy > 0 ? cov / Math.sqrt(vx * vy) : null;
+}
+// reachTime is the first instant a rising series reaches target, interpolated between readings.
+function reachTime(times, series, target) {
+  const i = series.findIndex((v) => v >= target);
+  if (i < 0) return null;
+  if (i === 0) return times[0];
+  return times[i - 1] + ((times[i] - times[i - 1]) * (target - series[i - 1])) / (series[i] - series[i - 1]);
+}
+
+// compareEvent sums up one event for the Mission Day comparison. Times (reach, hours) are counted
+// from the start of the Mission Day. routes, when the event has map geometry, give each mission's
+// length. Every figure reads the missions' final values; the completion split around the day reads
+// the total line, which joins Intel's hourly refreshes.
+export function compareEvent(model, start, routes = []) {
   const end = missionDayEnd(model.timeZone, start);
   const totalAt = (t) => (t < model.times[0] ? null : resample(model.times, model.totalLine, [Math.min(t, model.times.at(-1))])[0]);
   const total = model.totalLine.at(-1);
   const atStart = totalAt(start);
   const atEnd = totalAt(end);
-  const missions = model.missions.map((m, k) => ({
-    ...m, k, count: model.counts[k].at(-1) ?? 0, rating: model.ratings[k].at(-1),
-  }));
+  const lengths = new Map(routes.map((r) => [r.missionGuid, routeLengthKm(r.points)]));
+  const missions = model.missions.map((m, k) => {
+    const duration = model.durations[k].at(-1);
+    return {
+      ...m, k,
+      count: model.counts[k].at(-1) ?? 0,
+      rating: model.ratings[k].at(-1),
+      minutes: duration === null ? null : duration / 60000,
+      km: lengths.get(m.guid) ?? null,
+    };
+  });
+  const counts = missions.map((m) => m.count);
+  const countMean = mean(counts);
   const rated = missions.filter((m) => m.rating !== null);
+  const timed = missions.filter((m) => m.minutes !== null);
+  const routed = missions.filter((m) => m.km !== null);
+  const paced = routed.filter((m) => m.minutes !== null);
   const hours = model.hours.starts.map((h, j) => ({ t: h, hour: Math.round((h - start) / HOUR), added: model.hours.total[j] }));
   const peak = hours.reduce((best, h) => (h.added > (best?.added ?? 0) ? h : best), null);
+  const reach = (share) => (total > 0 ? reachTime(model.times, model.totalLine, share * total) - start : null);
+  const dayWeather = model.weatherHours.filter((w) => w.t >= start && w.t < end);
   return {
     start,
     end,
@@ -370,9 +426,46 @@ export function compareEvent(model, start) {
     after: atEnd === null ? null : Math.round(total - atEnd),
     peak,
     hours,
-    meanRating: rated.length ? rated.reduce((sum, m) => sum + m.rating, 0) / rated.length : null,
+    // Hours with at least a fifth of the busiest hour's completions.
+    activeHours: peak ? hours.filter((h) => h.added >= peak.added / 5).length : 0,
+    reach: { half: reach(0.5), most: reach(0.9) },
+    missions,
+    counts: {
+      min: Math.min(...counts),
+      median: median(counts),
+      max: Math.max(...counts),
+      // Spread of completions across missions: standard deviation over the mean.
+      cv: countMean > 0 ? Math.sqrt(mean(counts.map((c) => (c - countMean) ** 2))) / countMean : null,
+    },
+    meanRating: mean(rated.map((m) => m.rating)),
+    rating: {
+      median: median(rated.map((m) => m.rating)),
+      min: rated.length ? Math.min(...rated.map((m) => m.rating)) : null,
+      max: rated.length ? Math.max(...rated.map((m) => m.rating)) : null,
+      vsCount: pearson(rated.map((m) => m.count), rated.map((m) => m.rating)),
+    },
     lowest: [...rated].sort((a, b) => a.rating - b.rating || a.order - b.order).slice(0, 2),
     top: [...missions].sort((a, b) => b.count - a.count || a.order - b.order)[0],
+    duration: {
+      mean: mean(timed.map((m) => m.minutes)),
+      median: median(timed.map((m) => m.minutes)),
+      longest: [...timed].sort((a, b) => b.minutes - a.minutes || a.order - b.order)[0] ?? null,
+    },
+    route: routed.length
+      ? {
+          total: sum(routed.map((m) => m.km)),
+          mean: mean(routed.map((m) => m.km)),
+          kmh: paced.length ? sum(paced.map((m) => m.km)) / (sum(paced.map((m) => m.minutes)) / 60) : null,
+        }
+      : null,
+    weather: dayWeather.length
+      ? {
+          min: Math.min(...dayWeather.map((w) => w.temperature)),
+          max: Math.max(...dayWeather.map((w) => w.temperature)),
+          rain: sum(dayWeather.map((w) => w.amount)),
+          rainyHours: dayWeather.filter((w) => w.amount >= 0.1).length,
+        }
+      : null,
   };
 }
 

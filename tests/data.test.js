@@ -16,6 +16,7 @@ import {
   parseCSV,
   refreshPoints,
   resample,
+  routeLengthKm,
   runStatus,
   summarize,
   toCSV,
@@ -96,7 +97,7 @@ test("refreshPoints joins the readings where Intel's cached counters changed", (
 
 // Runs every 5 minutes from 01:00 UTC: mission a refreshes hourly (0, 10, 20; rated 90% from the
 // first refresh), mission b holds 3 completions and is never rated.
-function staircaseModel() {
+function staircaseModel(weatherHours = []) {
   const t0 = Date.parse("2026-11-07T01:00:00Z");
   const iso = (i) => new Date(t0 + i * 300_000).toISOString();
   const runs = Array.from({ length: 25 }, (_, i) => run(i + 1, iso(i)));
@@ -104,7 +105,7 @@ function staircaseModel() {
     snap(i + 1, "a", i < 12 ? 0 : i < 24 ? 10 : 20, i < 12 ? 0 : 900000),
     snap(i + 1, "b", 3),
   ]);
-  return buildModel({ timeZone: "Asia/Shanghai", missions, runs, snapshots });
+  return buildModel({ timeZone: "Asia/Shanghai", missions, runs, snapshots, weatherHours });
 }
 
 test("buildModel draws counts, ratings and the total through refresh points", () => {
@@ -147,8 +148,38 @@ test("compareEvent splits completions around the Mission Day", () => {
   assert.equal(c.meanRating, 90);
   assert.deepEqual(c.lowest.map((x) => [x.guid, x.rating]), [["a", 90]], "an unrated mission is not among the lowest");
   assert.equal(c.top.guid, "a");
+  assert.equal(c.activeHours, 2, "both hours with completions reach a fifth of the peak");
+  assert.deepEqual(c.counts, { min: 3, median: 11.5, max: 20, cv: 8.5 / 11.5 });
+  // The total line (rounded to whole completions) passes 11.5 between 11 and 12, at 01:52:30 UTC,
+  // and 20.7 between 20 and 21, at 02:43:30.
+  assert.deepEqual(c.reach, { half: -450, most: 2610 });
+  assert.deepEqual(c.rating, { median: 90, min: 90, max: 90, vsCount: null });
+  assert.deepEqual([c.duration.mean, c.duration.median, c.duration.longest.guid], [10, 10, "a"]);
+  assert.equal(c.route, null, "no map geometry");
+  assert.equal(c.weather, null, "no weather readings");
   const early = compareEvent(m, Date.parse("2026-11-06T16:00:00Z") / 1000);
   assert.deepEqual([early.before, early.onDay], [null, null], "a day that starts before the readings has no split");
+});
+
+test("compareEvent reads route lengths and the Mission Day's weather", () => {
+  const hour = (iso, temperature, amount) => ({ hour_start: iso, condition: "Rain", temperature: String(temperature), precipitation_chance: "0.5", precipitation_amount: String(amount) });
+  const m = staircaseModel([
+    hour("2026-11-06T15:00:00Z", 30, 9), // the hour before the day
+    hour("2026-11-06T16:00:00Z", 18, 0),
+    hour("2026-11-07T02:00:00Z", 24, 1.5),
+    hour("2026-11-07T03:00:00Z", 22, 0.05),
+  ]);
+  const c = compareEvent(m, Date.parse("2026-11-06T16:00:00Z") / 1000, [{ missionGuid: "a", points: [[0, 0], [0, 1]] }]);
+  assert.deepEqual(c.weather, { min: 18, max: 24, rain: 1.55, rainyHours: 1 });
+  assert.ok(Math.abs(c.route.total - 111.195) < 0.001, "one degree of longitude on the equator");
+  assert.equal(c.route.mean, c.route.total, "only mission a has a route");
+  assert.ok(Math.abs(c.route.kmh - c.route.total * 6) < 1e-9, "111 km in 10 minutes");
+  assert.equal(c.missions[1].km, null);
+});
+
+test("routeLengthKm sums great-circle legs", () => {
+  assert.equal(routeLengthKm([[23.1, 113.2]]), 0);
+  assert.ok(Math.abs(routeLengthKm([[0, 0], [1, 0], [1, 1]]) - (111.195 + 111.178)) < 0.01);
 });
 
 test("hourly completions fill empty hours", () => {

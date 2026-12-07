@@ -18,8 +18,12 @@ in your browser from the files below:
 - switch between events (the newest opens first; `#event=<slug>` links to one); the Mission Day
   (00:00–23:59 local time) is shaded on every time chart and offered as a range preset
 - compare up to three Mission Days side by side (`#view=compare`): each event is aligned on its
-  Mission Day, with a summary table, total and hourly completions (optionally per mission) and the
-  two lowest-rated missions of each event
+  Mission Day. A summary table covers scale and completion (full-set upper bound, spread across
+  missions), rhythm (when 50% and 90% of the final total were reached, active hours), duration and
+  route (route length, walking pace), ratings and the Mission Day's weather. Charts show total and
+  hourly completions (as totals, per mission or as a share of the final total), completions by
+  mission number, route length vs duration, completions vs rating, the two lowest-rated missions of
+  each event, and temperature and rain
 - pick any time range: presets, a custom range, or drag across a chart
 - highlight up to three missions
 - open the table behind any panel and download it as CSV
@@ -183,7 +187,7 @@ The dataset and dashboard are licensed under
 看板是纯 HTML、CSS 和 JavaScript，不需要构建。页面内容全部在浏览器中由上面列出的文件计算得出，你可以：
 
 - 切换活动（默认打开最新的一场；`#event=<slug>` 可直接链接到某场活动）；每张时间图都用灰底标出 Mission Day（当地时间 00:00–23:59），时间范围里也有"MD 当天"选项
-- 横向对比最多 3 场 Mission Day（`#view=compare`）：各场按 MD 当天对齐，包含并列对比表、累计与每小时完成数（可按任务平均），以及每场评分最低的两个任务
+- 横向对比最多 3 场 Mission Day（`#view=compare`）：各场按 MD 当天对齐。并列对比表涵盖参与规模与完成度（全套完成上限、任务间离散度）、节奏（达到最终 50% / 90% 的时刻、活跃小时）、用时与路线（路线长度、步速）、评分和 MD 当天天气；图表包括累计与每小时完成数（可切换总数、按任务平均、占最终 %）、按任务编号的完成数、路线长度与用时、完成数与评分、每场评分最低的两个任务，以及气温和降雨
 - 选择任意时间范围：预设、自定义范围，或在图上拖动
 - 高亮最多 3 个任务
 - 查看任意面板背后的数据表并下载 CSV

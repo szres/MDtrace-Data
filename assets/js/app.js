@@ -54,7 +54,8 @@ const state = {
   sort: { key: "order", dir: 1 },
   // Each compared event keeps its colour slot, like focused missions. from/to are seconds from the
   // Mission Day start.
-  compare: { slots: [], from: 0, to: 0, perMission: false }, // slots: [{ slug, slot }]
+  // measure: "total", "perMission" (divided by the event's missions) or "share" (of its final total).
+  compare: { slots: [], from: 0, to: 0, measure: "total" }, // slots: [{ slug, slot }]
 };
 let events = []; // the published events from events.json, newest first
 let current; // the event on screen: { entry, detail, model, geo, snapshotRows, missionDay }
@@ -221,7 +222,7 @@ function readCompareHash() {
     .map((s) => ({ slug: s.entry.slug, slot: s.slot }));
   state.compare.from = params.has("from") ? Number(params.get("from")) : NaN;
   state.compare.to = params.has("to") ? Number(params.get("to")) : NaN;
-  state.compare.perMission = params.get("per") === "mission";
+  state.compare.measure = { mission: "perMission", share: "share" }[params.get("per")] ?? "total";
 }
 
 function writeCompareHash() {
@@ -234,7 +235,7 @@ function writeCompareHash() {
     params.set("from", String(Math.round(state.compare.from)));
     params.set("to", String(Math.round(state.compare.to)));
   }
-  if (state.compare.perMission) params.set("per", "mission");
+  if (state.compare.measure !== "total") params.set("per", state.compare.measure === "share" ? "share" : "mission");
   params.set("lang", state.lang);
   history.replaceState(null, "", `#${params}`);
 }
@@ -429,6 +430,9 @@ function timeAxis(colors) {
   };
 }
 
+// axisLabel names an axis in the muted ink; without a label the axis keeps its compact size.
+const axisLabel = (colors, label) => (label ? { label, labelSize: 18, labelFont: `11px ${colors.font}` } : {});
+
 function valueAxis(colors, format) {
   return {
     stroke: colors.muted,
@@ -464,7 +468,7 @@ function shadeMissionDay(u, colors, from, to) {
 
 // timePlot mounts a uPlot chart synced with the others: shared crosshair, drag to zoom every panel.
 // The comparison passes its own x scale and axis (seconds from the Mission Day) and zoom handler.
-function timePlot(body, { height, x, series, yRange, yFormat, tooltipFor, draw, band = eventBand(), xScale, xAxis, onSelect = setRange }) {
+function timePlot(body, { height, x, series, yRange, yFormat, yLabel, tooltipFor, draw, band = eventBand(), xScale, xAxis, onSelect = setRange, drag = true }) {
   const colors = palette();
   const opts = {
     width: Math.max(200, contentWidth(body)),
@@ -472,12 +476,12 @@ function timePlot(body, { height, x, series, yRange, yFormat, tooltipFor, draw, 
     tzDate: (ts) => uPlot.tzDate(new Date(ts * 1e3), model.timeZone),
     fmtDate: (tpl) => uPlot.fmtDate(tpl, state.lang === "zh" ? zhDateNames : undefined),
     scales: { x: xScale ?? { time: true, min: state.from, max: state.to }, y: yRange ? { range: yRange } : {} },
-    axes: [xAxis ?? timeAxis(colors), valueAxis(colors, yFormat)],
+    axes: [xAxis ?? timeAxis(colors), { ...valueAxis(colors, yFormat), ...axisLabel(colors, yLabel) }],
     series: [{}, ...series.map(({ data, ...seriesOpts }) => seriesOpts)],
     legend: { show: false },
     cursor: {
       sync: { key: SYNC_KEY },
-      drag: { x: true, y: false, setScale: false },
+      drag: { x: drag, y: false, setScale: false },
       points: { size: 7, fill: colors.surface, width: 2 },
     },
     hooks: {
@@ -1109,66 +1113,106 @@ function compareGrid() {
 }
 
 function compareLegend(p, entries) {
-  for (const { color, name, dashed } of entries) {
-    p.legend.append(el("span", {}, el("span", { class: dashed ? "line dashed" : "line", style: { color } }), name));
+  for (const { color, name, dashed, dot } of entries) {
+    const key = dot ? el("span", { class: "dot", style: { background: color } }) : el("span", { class: dashed ? "line dashed" : "line", style: { color } });
+    p.legend.append(el("span", {}, key, name));
   }
 }
 
-function perMissionToggle() {
-  return el("button", {
-    class: "btn", type: "button", "aria-pressed": String(state.compare.perMission),
+// measureControl switches the completion charts between totals, per-mission averages and the
+// share of each event's final total.
+function measureControl() {
+  const measures = [["total", t("measureTotal")], ["perMission", t("perMission")], ["share", t("measureShare")]];
+  return el("div", { class: "seg", role: "group", "aria-label": t("measure") }, measures.map(([measure, label]) => el("button", {
+    type: "button", "aria-pressed": String(state.compare.measure === measure),
     onclick: () => {
-      state.compare.perMission = !state.compare.perMission;
+      state.compare.measure = measure;
       update();
     },
-  }, t("perMission"));
+  }, label)));
+}
+
+// measured turns an event's completions into the chosen measure; cumulative shares are whole
+// percentages, hourly shares keep a decimal.
+function measured(c, hourly) {
+  const n = c.data.model.missions.length;
+  switch (state.compare.measure) {
+    case "perMission": return { value: (v) => v / n, format: (v) => fmtNum(v, 1), digits: 2 };
+    case "share": return { value: (v) => (v / c.summary.total) * 100, format: (v) => fmtPct(v, hourly ? 1 : 0), digits: 2 };
+    default: return { value: (v) => v, format: (v) => fmtNum(v), digits: 0 };
+  }
 }
 
 function compareTablePanel() {
   const colors = palette();
   const share = (c, v) => (v === null ? t("none") : `${fmtNum(v)} (${fmtPct((v / c.summary.total) * 100, 0)})`);
   const mission = (m, value) => (m ? `${missionLabel(m)} · ${value}` : t("none"));
+  const minutes = (v) => (v === null || v === undefined ? t("none") : t("minutes", { m: fmtNum(v, 1) }));
+  const km = (v) => (v === null || v === undefined ? t("none") : `${fmtNum(v, 2)} km`);
   const rows = [
+    { section: t("cmpScale") },
     [t("cmpDay"), (c) => fmtEventDate(c.start, c.data.model.timeZone)],
     [t("cmpMissions"), (c) => fmtNum(c.data.model.missions.length)],
     [t("cmpTotal"), (c) => fmtNum(c.summary.total)],
     [t("cmpPerMission"), (c) => fmtNum(c.summary.total / c.data.model.missions.length, 1)],
+    [t("cmpFullSet"), (c) => t("atMost", { n: fmtNum(c.summary.counts.min) })],
+    [t("cmpCountRange"), (c) => `${fmtNum(c.summary.counts.min)} / ${fmtNum(c.summary.counts.median, 1)} / ${fmtNum(c.summary.counts.max)}`],
+    [t("cmpSpread"), (c) => fmtPct(c.summary.counts.cv === null ? null : c.summary.counts.cv * 100, 0)],
+    [t("cmpTop"), (c) => mission(c.summary.top, fmtNum(c.summary.top?.count))],
+    { section: t("cmpRhythm") },
     [t("cmpBefore"), (c) => share(c, c.summary.before)],
     [t("cmpOnDay"), (c) => share(c, c.summary.onDay)],
     [t("cmpAfter"), (c) => share(c, c.summary.after)],
+    [t("cmpHalf"), (c) => (c.summary.reach.half === null ? t("none") : fmtRel(c.summary.reach.half))],
+    [t("cmpMost"), (c) => (c.summary.reach.most === null ? t("none") : fmtRel(c.summary.reach.most))],
     [t("cmpPeak"), (c) => (c.summary.peak ? `${fmtRelHour(c.summary.peak.hour)} · ${fmtNum(c.summary.peak.added)}` : t("none"))],
+    [t("cmpActive"), (c) => t("hoursValue", { n: fmtNum(c.summary.activeHours) })],
+    { section: t("cmpEffort") },
+    [t("cmpDuration"), (c) => `${minutes(c.summary.duration.mean)} / ${minutes(c.summary.duration.median)}`],
+    [t("cmpLongest"), (c) => mission(c.summary.duration.longest, minutes(c.summary.duration.longest?.minutes))],
+    [t("cmpRouteTotal"), (c) => (c.summary.route ? `${fmtNum(c.summary.route.total, 1)} km` : t("none"))],
+    [t("cmpRouteMean"), (c) => km(c.summary.route?.mean)],
+    [t("cmpPace"), (c) => (c.summary.route?.kmh ? `${fmtNum(c.summary.route.kmh, 1)} km/h` : t("none"))],
+    { section: t("cmpRatings") },
     [t("cmpRating"), (c) => fmtPct(c.summary.meanRating)],
+    [t("cmpRatingMedian"), (c) => fmtPct(c.summary.rating.median)],
+    [t("cmpRatingRange"), (c) => (c.summary.rating.min === null ? t("none") : `${fmtPct(c.summary.rating.min, 0)} – ${fmtPct(c.summary.rating.max, 0)}`)],
     [t("cmpLowest"), (c) => mission(c.summary.lowest[0], fmtPct(c.summary.lowest[0]?.rating, 0))],
     [t("cmpSecondLowest"), (c) => mission(c.summary.lowest[1], fmtPct(c.summary.lowest[1]?.rating, 0))],
-    [t("cmpTop"), (c) => mission(c.summary.top, fmtNum(c.summary.top?.count))],
+    [t("cmpRatingVsCount"), (c) => fmtNum(c.summary.rating.vsCount, 2)],
+    { section: t("cmpWeather") },
+    [t("cmpTemperature"), (c) => (c.summary.weather ? `${fmtNum(c.summary.weather.min)}–${fmtNum(c.summary.weather.max)} °C` : t("none"))],
+    [t("cmpRain"), (c) => (c.summary.weather ? t("rainValue", { mm: fmtNum(c.summary.weather.rain, 1), hours: c.summary.weather.rainyHours }) : t("none"))],
   ];
   const ordered = [...comparing].sort((a, b) => a.slot - b.slot);
+  const metrics = rows.filter((r) => !r.section);
   const p = panel({
     title: t("compareSummary"), info: t("compareSummaryInfo"),
-    inspect: () => ({ header: [t("cmpMetric"), ...ordered.map(eventName)], rows: rows.map(([label, value]) => [label, ...ordered.map(value)]) }),
+    inspect: () => ({ header: [t("cmpMetric"), ...ordered.map(eventName)], rows: metrics.map(([label, value]) => [label, ...ordered.map(value)]) }),
   });
   const head = el("tr", {}, el("th", {}, t("cmpMetric")),
     ordered.map((c) => el("th", {}, el("span", { class: "key-line", style: { color: colors.series[c.slot] } }), eventName(c))));
-  const body = rows.map(([label, value]) => el("tr", {}, el("th", { scope: "row" }, label), ordered.map((c) => el("td", {}, value(c)))));
-  p.body.append(el("div", { class: "table-wrap" }, el("table", { class: "compare" }, el("thead", {}, head), el("tbody", {}, body))));
+  const body = rows.map((row) => (row.section
+    ? el("tr", { class: "section" }, el("th", { scope: "rowgroup", colspan: String(ordered.length + 1) }, row.section))
+    : el("tr", {}, el("th", { scope: "row" }, row[0]), ordered.map((c) => el("td", {}, row[1](c))))));
+  p.body.append(el("div", { class: "table-wrap full" }, el("table", { class: "compare" }, el("thead", {}, head), el("tbody", {}, body))));
   return { root: p.root };
 }
 
 function compareTotalPanel(grid) {
   const colors = palette();
-  const per = state.compare.perMission;
-  const format = (v) => fmtNum(v, per ? 1 : 0);
+  const share = state.compare.measure === "share";
   const lines = comparing.map((c) => {
-    const n = c.data.model.missions.length;
+    const m = measured(c, false);
     const values = resample(c.data.model.times, c.data.model.totalLine, grid.map((r) => c.start + r));
-    return { c, data: values.map((v) => (v === null ? null : per ? v / n : v)) };
+    return { c, m, data: values.map((v) => (v === null ? null : m.value(v))) };
   });
   const p = panel({
-    title: t(per ? "compareTotalPer" : "compareTotal"), info: t("compareTotalInfo"), actions: [perMissionToggle()],
+    title: { total: t("compareTotal"), perMission: t("compareTotalPer"), share: t("compareTotalShare") }[state.compare.measure], info: t("compareTotalInfo"), actions: [measureControl()],
     inspect: () => ({
       header: [t("colMdTime"), ...lines.map((l) => eventName(l.c))],
       rows: grid.map((r, i) => [r, i]).filter(([r]) => r >= state.compare.from && r <= state.compare.to)
-        .map(([r, i]) => [fmtRel(r), ...lines.map((l) => (l.data[i] === null ? null : Number(l.data[i].toFixed(per ? 1 : 0))))]),
+        .map(([r, i]) => [fmtRel(r), ...lines.map((l) => (l.data[i] === null ? null : Number(l.data[i].toFixed(l.m.digits))))]),
     }),
   });
   compareLegend(p, lines.map((l) => ({ color: colors.series[l.c.slot], name: eventName(l.c) })));
@@ -1177,36 +1221,34 @@ function compareTotalPanel(grid) {
     mount: () => comparePlot(p.body, {
       x: grid,
       series: lines.map((l) => lineSeries(eventName(l.c), l.data, colors.series[l.c.slot], 2)),
-      yRange: (u, min, max) => [0, Math.max(per ? 1 : 10, max * 1.12)],
-      yFormat: format,
+      yRange: share ? () => [0, 105] : (u, min, max) => [0, Math.max(state.compare.measure === "total" ? 10 : 1, max * 1.12)],
+      yFormat: (v) => lines[0].m.format(v),
       tooltipFor: (i) => ({
         title: fmtRel(grid[i]),
-        rows: lines.filter((l) => l.data[i] !== null).map((l) => ({ color: colors.series[l.c.slot], value: format(l.data[i]), name: eventName(l.c) })),
+        rows: lines.filter((l) => l.data[i] !== null).map((l) => ({ color: colors.series[l.c.slot], value: l.m.format(l.data[i]), name: eventName(l.c) })),
       }),
-      draw: (u, c) => endLabels(u, c, grid, lines.map((l) => ({ data: l.data, label: (v) => `${eventShortName(l.c)} ${format(v)}` }))),
+      draw: (u, c) => endLabels(u, c, grid, lines.map((l) => ({ data: l.data, label: (v) => `${eventShortName(l.c)} ${l.m.format(v)}` }))),
     }),
   };
 }
 
 function compareHourlyPanel() {
   const colors = palette();
-  const per = state.compare.perMission;
-  const format = (v) => fmtNum(v, per ? 1 : 0);
   const hours = comparing.flatMap((c) => c.summary.hours.map((h) => h.hour));
   const first = Math.min(...hours);
   const grid = Array.from({ length: Math.max(...hours) - first + 1 }, (_, i) => first + i);
   const x = grid.map((h) => h * HOUR + HOUR / 2);
   const lines = comparing.map((c) => {
+    const m = measured(c, true);
     const byHour = new Map(c.summary.hours.map((h) => [h.hour, h.added]));
-    const n = c.data.model.missions.length;
-    return { c, data: grid.map((h) => (byHour.has(h) ? byHour.get(h) / (per ? n : 1) : null)) };
+    return { c, m, data: grid.map((h) => (byHour.has(h) ? m.value(byHour.get(h)) : null)) };
   });
   const p = panel({
-    title: t(per ? "compareHourlyPer" : "compareHourly"), info: t("compareHourlyInfo"), actions: [perMissionToggle()],
+    title: { total: t("compareHourly"), perMission: t("compareHourlyPer"), share: t("compareHourlyShare") }[state.compare.measure], info: t("compareHourlyInfo"), actions: [measureControl()],
     inspect: () => ({
       header: [t("colMdHour"), ...lines.map((l) => eventName(l.c))],
       rows: grid.map((h, i) => [h, i]).filter(([h]) => (h + 1) * HOUR > state.compare.from && h * HOUR <= state.compare.to)
-        .map(([h, i]) => [fmtRelHour(h), ...lines.map((l) => (l.data[i] === null ? null : Number(l.data[i].toFixed(per ? 2 : 0))))]),
+        .map(([h, i]) => [fmtRelHour(h), ...lines.map((l) => (l.data[i] === null ? null : Number(l.data[i].toFixed(l.m.digits))))]),
     }),
   });
   compareLegend(p, lines.map((l) => ({ color: colors.series[l.c.slot], name: eventName(l.c) })));
@@ -1215,7 +1257,171 @@ function compareHourlyPanel() {
     mount: () => comparePlot(p.body, {
       x,
       series: lines.map((l) => lineSeries(eventName(l.c), l.data, colors.series[l.c.slot], 2)),
-      yRange: (u, min, max) => [0, Math.max(per ? 1 : 10, max * 1.12)],
+      yRange: (u, min, max) => [0, Math.max(state.compare.measure === "total" ? 10 : 1, max * 1.12)],
+      yFormat: (v) => lines[0].m.format(v),
+      tooltipFor: (i) => ({
+        title: fmtRelHour(grid[i]),
+        rows: lines.filter((l) => l.data[i] !== null).map((l) => ({ color: colors.series[l.c.slot], value: l.m.format(l.data[i]), name: eventName(l.c) })),
+      }),
+    }),
+  };
+}
+
+function numberAxis(colors, format, label, incrs) {
+  return {
+    stroke: colors.muted,
+    font: `11px ${colors.font}`,
+    grid: { stroke: colors.grid, width: 1 },
+    ticks: { stroke: colors.grid, width: 1, size: 4 },
+    size: 30,
+    space: 40,
+    incrs,
+    values: (u, splits) => splits.map(format),
+    ...axisLabel(colors, label),
+  };
+}
+
+// Final completions of every mission by its number in the set, one line per event.
+function compareOrderPanel() {
+  const colors = palette();
+  const longest = Math.max(...comparing.map((c) => c.data.model.missions.length));
+  const orders = Array.from({ length: longest }, (_, i) => i + 1);
+  const lines = comparing.map((c) => {
+    const byOrder = new Map(c.summary.missions.map((m) => [m.order, m]));
+    return { c, byOrder, data: orders.map((o) => byOrder.get(o)?.count ?? null) };
+  });
+  const orderLabel = (o) => `#${String(o).padStart(2, "0")}`;
+  const p = panel({
+    title: t("compareOrder"), info: t("compareOrderInfo"),
+    inspect: () => ({
+      header: [t("colOrder"), ...lines.map((l) => eventName(l.c))],
+      rows: orders.map((o, i) => [orderLabel(o), ...lines.map((l) => (l.data[i] === null ? null : `${l.byOrder.get(o).name} · ${l.data[i]}`))]),
+    }),
+  });
+  compareLegend(p, lines.map((l) => ({ color: colors.series[l.c.slot], name: eventName(l.c) })));
+  return {
+    root: p.root,
+    mount: () => timePlot(p.body, {
+      height: 260,
+      x: orders,
+      series: lines.map((l) => ({ ...lineSeries(eventName(l.c), l.data, colors.series[l.c.slot], 2), points: { show: true, size: 7, width: 2, stroke: colors.series[l.c.slot], fill: colors.surface } })),
+      xScale: { time: false, min: 0.5, max: longest + 0.5 },
+      xAxis: numberAxis(colors, orderLabel, t("axisOrder"), [1, 2, 3, 4, 6]),
+      band: null,
+      drag: false,
+      yRange: (u, min, max) => [0, Math.max(10, max * 1.1)],
+      yFormat: (v) => fmtNum(v),
+      yLabel: t("axisCompletions"),
+      tooltipFor: (i) => ({
+        title: orderLabel(orders[i]),
+        rows: lines.filter((l) => l.data[i] !== null)
+          .map((l) => ({ color: colors.series[l.c.slot], value: fmtNum(l.data[i]), name: `${eventShortName(l.c)} ${l.byOrder.get(orders[i]).name}` })),
+      }),
+    }),
+  };
+}
+
+// scatterPanel puts every mission of every event on one plane, coloured by event. uPlot needs an
+// ascending x, so the points are sorted by x and each event's series is null at the others' points.
+function scatterPanel({ title, info, span, point, xFormat, yFormat, xLabel, yLabel, yRange, describe }) {
+  const colors = palette();
+  const points = comparing.flatMap((c) => c.summary.missions.map((m) => ({ c, m, ...point(m) })))
+    .filter((d) => d.x !== null && d.y !== null)
+    .sort((a, b) => a.x - b.x);
+  const p = panel({
+    title, info, span,
+    inspect: () => ({
+      header: [t("event"), t("colMission"), xLabel, yLabel],
+      rows: points.map((d) => [eventName(d.c), missionLabel(d.m), Number(d.x.toFixed(2)), Number(d.y.toFixed(1))]),
+    }),
+  });
+  compareLegend(p, comparing.map((c) => ({ color: colors.series[c.slot], name: eventName(c), dot: true })));
+  if (points.length === 0) {
+    p.body.append(el("div", { class: "empty" }, t("noData")));
+    return { root: p.root };
+  }
+  const xPad = (points.at(-1).x - points[0].x || 1) * 0.04;
+  return {
+    root: p.root,
+    mount: () => timePlot(p.body, {
+      height: 300,
+      x: points.map((d) => d.x),
+      series: comparing.map((c) => ({
+        label: eventName(c),
+        data: points.map((d) => (d.c === c ? d.y : null)),
+        stroke: colors.series[c.slot],
+        width: 0,
+        paths: () => null,
+        // A 2px surface ring keeps overlapping points apart.
+        points: { show: true, size: 9, width: 2, stroke: colors.surface, fill: colors.series[c.slot] },
+      })),
+      xScale: { time: false, min: points[0].x - xPad, max: points.at(-1).x + xPad },
+      xAxis: numberAxis(colors, xFormat, xLabel),
+      band: null,
+      drag: false,
+      yRange,
+      yFormat,
+      yLabel,
+      tooltipFor: (i) => {
+        const d = points[i];
+        return { title: `${eventShortName(d.c)} ${missionLabel(d.m)}`, rows: [{ color: colors.series[d.c.slot], value: describe(d), name: eventName(d.c) }] };
+      },
+    }),
+  };
+}
+
+function compareEffortPanel() {
+  return scatterPanel({
+    title: t("compareEffort"), info: t("compareEffortInfo"), span: 12,
+    point: (m) => ({ x: m.km, y: m.minutes }),
+    xFormat: (v) => `${fmtNum(v, 1)} km`, yFormat: (v) => fmtNum(v),
+    xLabel: t("axisRouteKm"), yLabel: t("axisMinutes"),
+    yRange: (u, min, max) => [0, Math.max(10, max * 1.1)],
+    describe: (d) => `${fmtNum(d.x, 2)} km · ${t("minutes", { m: fmtNum(d.y, 1) })}`,
+  });
+}
+
+function compareRatingScatterPanel() {
+  return scatterPanel({
+    title: t("compareRatingVsCount"), info: t("compareRatingVsCountInfo"), span: 12,
+    point: (m) => ({ x: m.count, y: m.rating }),
+    xFormat: (v) => fmtNum(v), yFormat: (v) => fmtPct(v, 0),
+    xLabel: t("axisCompletions"), yLabel: t("axisRating"),
+    yRange: () => [0, 100],
+    describe: (d) => `${fmtNum(d.x)} · ${fmtPct(d.y, 0)}`,
+  });
+}
+
+// Weather around each Mission Day: temperature or hourly rain, on the comparison's clock.
+function compareWeatherPanel(kind) {
+  const colors = palette();
+  const rain = kind === "rain";
+  const withWeather = comparing.filter((c) => c.data.model.weatherHours.length > 0);
+  if (withWeather.length === 0) return null;
+  const rel = (c, w) => Math.round((w.t - c.start) / HOUR);
+  const hours = withWeather.flatMap((c) => c.data.model.weatherHours.map((w) => rel(c, w)));
+  const first = Math.min(...hours);
+  const grid = Array.from({ length: Math.max(...hours) - first + 1 }, (_, i) => first + i);
+  const lines = withWeather.map((c) => {
+    const byHour = new Map(c.data.model.weatherHours.map((w) => [rel(c, w), rain ? w.amount : w.temperature]));
+    return { c, data: grid.map((h) => byHour.get(h) ?? null) };
+  });
+  const format = rain ? (v) => `${fmtNum(v, 1)} mm` : (v) => `${fmtNum(v)} °C`;
+  const p = panel({
+    title: rain ? t("compareRain") : t("compareTemp"), info: t("compareWeatherInfo"), span: 12,
+    inspect: () => ({
+      header: [t("colMdHour"), ...lines.map((l) => eventName(l.c))],
+      rows: grid.map((h, i) => [fmtRelHour(h), ...lines.map((l) => l.data[i])]),
+    }),
+  });
+  compareLegend(p, lines.map((l) => ({ color: colors.series[l.c.slot], name: eventName(l.c) })));
+  return {
+    root: p.root,
+    mount: () => comparePlot(p.body, {
+      height: 220,
+      x: grid.map((h) => h * HOUR + HOUR / 2),
+      series: lines.map((l) => lineSeries(eventName(l.c), l.data, colors.series[l.c.slot], 2)),
+      yRange: rain ? (u, min, max) => [0, Math.max(1, max * 1.15)] : (u, min, max) => [Math.floor(min - 1), Math.ceil(max + 1)],
       yFormat: format,
       tooltipFor: (i) => ({
         title: fmtRelHour(grid[i]),
@@ -1273,9 +1479,14 @@ function renderCompare() {
     compareTablePanel(),
     compareTotalPanel(grid),
     compareHourlyPanel(),
+    compareOrderPanel(),
+    compareEffortPanel(),
+    compareRatingScatterPanel(),
     compareLowestPanel(grid, "rating"),
     compareLowestPanel(grid, "count"),
-  ]);
+    compareWeatherPanel("temperature"),
+    compareWeatherPanel("rain"),
+  ].filter(Boolean));
 }
 
 // ---------- controls ----------
@@ -1593,7 +1804,8 @@ async function showCompare() {
   state.view = "compare";
   comparing = chosen.map((c, i) => {
     if (!data[i].missionDay) throw new Error(`${eventDir(c.slug)}event.json has no missionDay`);
-    return { ...c, data: data[i], start: data[i].missionDay.start, summary: compareEvent(data[i].model, data[i].missionDay.start) };
+    const start = data[i].missionDay.start;
+    return { ...c, data: data[i], start, summary: compareEvent(data[i].model, start, data[i].geo?.routes ?? []) };
   });
   clampCompareRange(state.compare.from, state.compare.to);
   writeCompareHash();
