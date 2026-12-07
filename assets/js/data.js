@@ -309,6 +309,73 @@ export function refreshPoints(times, readings) {
   return points;
 }
 
+// missionDayStart returns the instant a Mission Day begins: 00:00 of its date (YYYY-MM-DD) in the
+// event's time zone. The day runs until the next local midnight.
+export function missionDayStart(timeZone, day) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day ?? "")) throw new Error(`invalid Mission Day ${JSON.stringify(day)}`);
+  const local = Date.parse(`${day}T00:00:00Z`) / 1000;
+  if (!Number.isFinite(local) || new Date(local * 1000).toISOString().slice(0, 10) !== day) {
+    throw new Error(`invalid Mission Day ${JSON.stringify(day)}`);
+  }
+  return fromWallClock(timeZone, local);
+}
+
+// missionDayEnd returns the next local midnight after a Mission Day's start (23 or 25 hours later
+// when daylight saving changes that day).
+export function missionDayEnd(timeZone, start) {
+  return localMidnight(timeZone, start + 36 * HOUR);
+}
+
+// resample reads a series at the instants in grid (ascending). Between non-null readings it is
+// linear, so lines drawn through refresh points keep their shape; after the last non-null reading
+// it holds that value until the last run. Outside the readings it is null.
+export function resample(times, series, grid) {
+  const points = [];
+  series.forEach((v, i) => {
+    if (v !== null) points.push(i);
+  });
+  const end = times.at(-1);
+  let j = 0;
+  return grid.map((t) => {
+    if (points.length === 0 || t < times[points[0]] || t > end) return null;
+    while (j + 1 < points.length && times[points[j + 1]] <= t) j++;
+    const a = points[j];
+    const b = points[j + 1];
+    if (b === undefined) return series[a];
+    return series[a] + ((series[b] - series[a]) * (t - times[a])) / (times[b] - times[a]);
+  });
+}
+
+// compareEvent sums up one event for the Mission Day comparison: completions before, on and
+// after the day, the busiest hour, the mean final rating and the two lowest-rated missions.
+// Hours are counted from the start of the Mission Day.
+export function compareEvent(model, start) {
+  const end = missionDayEnd(model.timeZone, start);
+  const totalAt = (t) => (t < model.times[0] ? null : resample(model.times, model.totalLine, [Math.min(t, model.times.at(-1))])[0]);
+  const total = model.totalLine.at(-1);
+  const atStart = totalAt(start);
+  const atEnd = totalAt(end);
+  const missions = model.missions.map((m, k) => ({
+    ...m, k, count: model.counts[k].at(-1) ?? 0, rating: model.ratings[k].at(-1),
+  }));
+  const rated = missions.filter((m) => m.rating !== null);
+  const hours = model.hours.starts.map((h, j) => ({ t: h, hour: Math.round((h - start) / HOUR), added: model.hours.total[j] }));
+  const peak = hours.reduce((best, h) => (h.added > (best?.added ?? 0) ? h : best), null);
+  return {
+    start,
+    end,
+    total,
+    before: atStart === null ? null : Math.round(atStart),
+    onDay: atStart === null || atEnd === null ? null : Math.round(atEnd - atStart),
+    after: atEnd === null ? null : Math.round(total - atEnd),
+    peak,
+    hours,
+    meanRating: rated.length ? rated.reduce((sum, m) => sum + m.rating, 0) / rated.length : null,
+    lowest: [...rated].sort((a, b) => a.rating - b.rating || a.order - b.order).slice(0, 2),
+    top: [...missions].sort((a, b) => b.count - a.count || a.order - b.order)[0],
+  };
+}
+
 // indexAtOrBefore returns the last index whose time is <= t, or -1.
 export function indexAtOrBefore(times, t) {
   let lo = 0;

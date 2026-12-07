@@ -2,10 +2,14 @@ import uPlot from "../vendor/uplot/uPlot.esm.js";
 import {
   HOUR,
   buildModel,
+  compareEvent,
   dayPresets,
   fromWallClock,
+  missionDayEnd,
+  missionDayStart,
   offsetLabel,
   parseCSV,
+  resample,
   runStatus,
   summarize,
   toCSV,
@@ -25,6 +29,11 @@ const DATA_FILES = {
 };
 const GEO_FILES = { routes: "geo/routes.json", coastline: "geo/coastline.json" };
 const MAX_FOCUS = 3;
+// The comparison has one categorical colour per event, so it shows at most three.
+const MAX_COMPARE = 3;
+const DAY_SECONDS = 24 * HOUR;
+// The comparison reads every event on one 5-minute grid, in seconds from its Mission Day start.
+const COMPARE_STEP = 300;
 const SYNC_KEY = "mdtrace";
 const MIN_RANGE = 30 * 60;
 const zhDateNames = {
@@ -35,6 +44,7 @@ const zhDateNames = {
 };
 
 const state = {
+  view: "event", // "event" or "compare"
   lang: "en",
   from: 0,
   to: 0,
@@ -42,9 +52,13 @@ const state = {
   focus: [], // [{ k, slot }]
   mapView: "all",
   sort: { key: "order", dir: 1 },
+  // Each compared event keeps its colour slot, like focused missions. from/to are seconds from the
+  // Mission Day start.
+  compare: { slots: [], from: 0, to: 0, perMission: false }, // slots: [{ slug, slot }]
 };
 let events = []; // the published events from events.json, newest first
-let current; // the event on screen: { entry, detail, model, geo, snapshotRows }
+let current; // the event on screen: { entry, detail, model, geo, snapshotRows, missionDay }
+let comparing = []; // the compared events: [{ slug, slot, entry, data, start, summary }]
 let model;
 const loaded = new Map(); // slug -> promise of a loaded event
 let t = translator("en");
@@ -120,7 +134,7 @@ function palette() {
   const v = (name) => cs.getPropertyValue(name).trim();
   return {
     ink: v("--ink"), ink2: v("--ink-2"), muted: v("--muted"), grid: v("--grid"), axis: v("--axis"),
-    surface: v("--surface"), context: v("--context"),
+    surface: v("--surface"), context: v("--context"), band: v("--band"),
     series: [v("--series-1"), v("--series-2"), v("--series-3")],
     seq: ["--seq-100", "--seq-200", "--seq-300", "--seq-400", "--seq-500", "--seq-600", "--seq-700"].map(v),
     good: v("--good"), warning: v("--warning"), critical: v("--critical"),
@@ -153,10 +167,19 @@ function hashEvent() {
   return events.find((e) => e.slug === slug) ?? events[0];
 }
 
-function readHash() {
-  const params = new URLSearchParams(location.hash.slice(1));
+const hashParams = () => new URLSearchParams(location.hash.slice(1));
+const hashWantsCompare = () => hashParams().get("view") === "compare";
+// Events with a Mission Day date can be compared; events.json lists them newest first.
+const comparableEvents = () => events.filter((e) => e.missionDay);
+
+function readLang(params) {
   const lang = params.get("lang");
   state.lang = lang === "zh" || lang === "en" ? lang : navigator.language?.startsWith("zh") ? "zh" : "en";
+}
+
+function readHash() {
+  const params = hashParams();
+  readLang(params);
   const from = Number(params.get("from"));
   const to = Number(params.get("to"));
   state.from = model.extent.from;
@@ -180,6 +203,86 @@ function writeHash() {
   params.set("lang", state.lang);
   if (state.mapView === "cluster") params.set("map", "cluster");
   history.replaceState(null, "", `#${params}`);
+}
+
+// readCompareHash picks the compared events and the zoom; the range is clamped once the events are
+// loaded. `events` lists slugs by colour slot ("a,,c" leaves the second colour unused), so an event
+// keeps its colour when another is removed. By default the newest three are coloured oldest first.
+function readCompareHash() {
+  const params = hashParams();
+  readLang(params);
+  const available = comparableEvents();
+  const asked = params.has("events")
+    ? params.get("events").split(",").slice(0, MAX_COMPARE).map((slug, slot) => ({ entry: available.find((e) => e.slug === slug), slot }))
+    : available.slice(0, MAX_COMPARE).sort((a, b) => a.missionDay.localeCompare(b.missionDay)).map((entry, slot) => ({ entry, slot }));
+  const seen = new Set();
+  state.compare.slots = asked
+    .filter((s) => s.entry && !seen.has(s.entry.slug) && seen.add(s.entry.slug))
+    .map((s) => ({ slug: s.entry.slug, slot: s.slot }));
+  state.compare.from = params.has("from") ? Number(params.get("from")) : NaN;
+  state.compare.to = params.has("to") ? Number(params.get("to")) : NaN;
+  state.compare.perMission = params.get("per") === "mission";
+}
+
+function writeCompareHash() {
+  const params = new URLSearchParams();
+  params.set("view", "compare");
+  const bySlot = new Array(Math.max(...state.compare.slots.map((s) => s.slot)) + 1).fill("");
+  for (const s of state.compare.slots) bySlot[s.slot] = s.slug;
+  params.set("events", bySlot.join(","));
+  if (Number.isFinite(state.compare.from) && Number.isFinite(state.compare.to)) {
+    params.set("from", String(Math.round(state.compare.from)));
+    params.set("to", String(Math.round(state.compare.to)));
+  }
+  if (state.compare.perMission) params.set("per", "mission");
+  params.set("lang", state.lang);
+  history.replaceState(null, "", `#${params}`);
+}
+
+// compareExtent spans the readings of every compared event, in seconds from its Mission Day.
+function compareExtent() {
+  return {
+    from: Math.min(...comparing.map((c) => c.data.model.times[0] - c.start)),
+    to: Math.max(...comparing.map((c) => c.data.model.times.at(-1) - c.start)),
+  };
+}
+
+function clampCompareRange(from, to) {
+  const extent = compareExtent();
+  const valid = Number.isFinite(from) && Number.isFinite(to) && from !== to;
+  let a = valid ? Math.max(extent.from, Math.min(from, to)) : extent.from;
+  let b = valid ? Math.min(extent.to, Math.max(from, to)) : extent.to;
+  if (b - a < MIN_RANGE) {
+    const mid = (a + b) / 2;
+    a = Math.max(extent.from, mid - MIN_RANGE / 2);
+    b = Math.min(extent.to, a + MIN_RANGE);
+  }
+  state.compare.from = a;
+  state.compare.to = b;
+}
+
+function setCompareRange(from, to) {
+  clampCompareRange(from, to);
+  update();
+}
+
+// toggleCompare adds or removes an event; a fourth replaces the oldest choice and takes its colour.
+function toggleCompare(slug) {
+  const slots = state.compare.slots;
+  const existing = slots.findIndex((s) => s.slug === slug);
+  if (existing >= 0) {
+    if (slots.length > 1) slots.splice(existing, 1);
+  } else if (slots.length < MAX_COMPARE) {
+    const used = new Set(slots.map((s) => s.slot));
+    slots.push({ slug, slot: [0, 1, 2].find((n) => !used.has(n)) });
+  } else {
+    const [oldest] = slots.splice(0, 1);
+    slots.push({ slug, slot: oldest.slot });
+  }
+  state.compare.from = NaN;
+  state.compare.to = NaN;
+  writeCompareHash();
+  showCompare().catch(showError);
 }
 
 function clampRange(from, to) {
@@ -337,16 +440,39 @@ function valueAxis(colors, format) {
   };
 }
 
+// The event's Mission Day on the time charts, or null when the event names none.
+const eventBand = () => (state.view === "event" && current?.missionDay ? [current.missionDay.start, current.missionDay.end] : null);
+
+// shadeMissionDay fills the Mission Day behind a plot's series and names it at the top.
+function shadeMissionDay(u, colors, from, to) {
+  const left = Math.max(u.bbox.left, u.valToPos(from, "x", true));
+  const right = Math.min(u.bbox.left + u.bbox.width, u.valToPos(to, "x", true));
+  if (right <= left) return;
+  const ctx = u.ctx;
+  ctx.save();
+  ctx.fillStyle = colors.band;
+  ctx.fillRect(left, u.bbox.top, right - left, u.bbox.height);
+  if (right - left > 70 * uPlot.pxRatio) {
+    ctx.font = `${11 * uPlot.pxRatio}px ${colors.font}`;
+    ctx.fillStyle = colors.muted;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    ctx.fillText(t("mdBand"), left + 6 * uPlot.pxRatio, u.bbox.top + 4 * uPlot.pxRatio);
+  }
+  ctx.restore();
+}
+
 // timePlot mounts a uPlot chart synced with the others: shared crosshair, drag to zoom every panel.
-function timePlot(body, { height, x, series, yRange, yFormat, tooltipFor, draw }) {
+// The comparison passes its own x scale and axis (seconds from the Mission Day) and zoom handler.
+function timePlot(body, { height, x, series, yRange, yFormat, tooltipFor, draw, band = eventBand(), xScale, xAxis, onSelect = setRange }) {
   const colors = palette();
   const opts = {
     width: Math.max(200, contentWidth(body)),
     height,
     tzDate: (ts) => uPlot.tzDate(new Date(ts * 1e3), model.timeZone),
     fmtDate: (tpl) => uPlot.fmtDate(tpl, state.lang === "zh" ? zhDateNames : undefined),
-    scales: { x: { time: true, min: state.from, max: state.to }, y: yRange ? { range: yRange } : {} },
-    axes: [timeAxis(colors), valueAxis(colors, yFormat)],
+    scales: { x: xScale ?? { time: true, min: state.from, max: state.to }, y: yRange ? { range: yRange } : {} },
+    axes: [xAxis ?? timeAxis(colors), valueAxis(colors, yFormat)],
     series: [{}, ...series.map(({ data, ...seriesOpts }) => seriesOpts)],
     legend: { show: false },
     cursor: {
@@ -360,7 +486,7 @@ function timePlot(body, { height, x, series, yRange, yFormat, tooltipFor, draw }
         const from = u.posToVal(u.select.left, "x");
         const to = u.posToVal(u.select.left + u.select.width, "x");
         u.setSelect({ left: 0, width: 0, top: 0, height: 0 }, false);
-        setRange(from, to);
+        onSelect(from, to);
       }],
       setCursor: [(u) => {
         if (hoveredPlot !== u) return;
@@ -373,6 +499,7 @@ function timePlot(body, { height, x, series, yRange, yFormat, tooltipFor, draw }
         const content = tooltipFor(i);
         showTooltip(rect.left + u.cursor.left, rect.top + u.cursor.top, content.title, content.rows);
       }],
+      drawClear: band ? [(u) => shadeMissionDay(u, colors, band[0], band[1])] : [],
       draw: draw ? [(u) => draw(u, colors)] : [],
     },
   };
@@ -388,8 +515,8 @@ function timePlot(body, { height, x, series, yRange, yFormat, tooltipFor, draw }
 }
 
 // Lines through Intel's refresh points have nulls between the points, which spanGaps joins.
-const lineSeries = (label, data, color, width = 2, spanGaps = false) => ({
-  label, data, stroke: color, width, spanGaps, points: { show: false },
+const lineSeries = (label, data, color, width = 2, spanGaps = false, dash = undefined) => ({
+  label, data, stroke: color, width, spanGaps, dash, points: { show: false },
 });
 const barSeries = (label, data, color) => ({
   label, data, fill: color, stroke: color, width: 0, points: { show: false },
@@ -658,6 +785,15 @@ function pacePanel(summary, span) {
         ctx.fillRect(labelWidth + j * cellW + 1, k * rowH + 1, Math.max(1, cellW - 2), rowH - 2);
       });
     });
+    // The Mission Day's first and last hour are bounded by vertical rules.
+    const band = eventBand();
+    if (band) {
+      ctx.fillStyle = colors.ink2;
+      summary.hours.forEach((h, j) => {
+        if (h.t === band[0]) ctx.fillRect(labelWidth + j * cellW - 1, 0, 2, model.missions.length * rowH);
+        if (h.t + HOUR === band[1]) ctx.fillRect(labelWidth + (j + 1) * cellW - 1, 0, 2, model.missions.length * rowH);
+      });
+    }
     ctx.fillStyle = colors.muted;
     ctx.font = `11px ${colors.font}`;
     ctx.textAlign = "center";
@@ -902,11 +1038,255 @@ function downloadsPanel() {
   return { root: p.root };
 }
 
+// ---------- Mission Day comparison ----------
+
+// Times in the comparison are seconds from each event's Mission Day start, read on that day's clock.
+function mdDayName(rel) {
+  const day = Math.floor(rel / DAY_SECONDS);
+  if (day === 0) return t("mdDay");
+  return day < 0 ? t("mdDaysBefore", { n: -day }) : t("mdDaysAfter", { n: day });
+}
+function relClock(rel) {
+  const s = ((rel % DAY_SECONDS) + DAY_SECONDS) % DAY_SECONDS;
+  return `${String(Math.floor(s / HOUR)).padStart(2, "0")}:${String(Math.floor((s % HOUR) / 60)).padStart(2, "0")}`;
+}
+const fmtRel = (rel) => `${mdDayName(rel)} ${relClock(rel)}`;
+const fmtRelHour = (hour) => `${mdDayName(hour * HOUR)} ${relClock(hour * HOUR)}–${relClock((hour + 1) * HOUR)}`;
+const eventName = (c) => localized(c.entry.name);
+// "MD 2026 Guangzhou" -> "Guangzhou", for labels beside the lines.
+const eventShortName = (c) => eventName(c).replace(/^MD\s*\d{4}\s*/, "");
+function fmtEventDate(s, timeZone) {
+  return new Intl.DateTimeFormat(locale(), { timeZone, weekday: "short", year: "numeric", month: "short", day: "numeric" }).format(s * 1000);
+}
+
+function relAxis(colors) {
+  return {
+    stroke: colors.muted,
+    font: `11px ${colors.font}`,
+    grid: { stroke: colors.grid, width: 1 },
+    ticks: { stroke: colors.grid, width: 1, size: 4 },
+    size: 44,
+    space: 56,
+    incrs: [HOUR, 2 * HOUR, 3 * HOUR, 6 * HOUR, 12 * HOUR, DAY_SECONDS],
+    values: (u, splits) => {
+      const days = splits.map(mdDayName);
+      const shown = dayLabelPositions(days, splits.map((s) => u.valToPos(s, "x")));
+      return splits.map((s, i) => (shown[i] ? `${relClock(s)}\n${days[i]}` : relClock(s)));
+    },
+  };
+}
+
+// comparePlot is a timePlot on the comparison's clock, with the Mission Day shaded.
+function comparePlot(body, opts) {
+  return timePlot(body, {
+    height: 280,
+    ...opts,
+    band: [0, DAY_SECONDS],
+    xScale: { time: false, min: state.compare.from, max: state.compare.to },
+    xAxis: relAxis(palette()),
+    onSelect: setCompareRange,
+  });
+}
+
+// endLabels names each line at its last point inside the zoom (label(value) gives the text), pushed
+// apart so none overlap.
+function endLabels(u, c, x, lines) {
+  const labels = lines.flatMap((line) => {
+    for (let i = x.length - 1; i >= 0; i--) {
+      if (x[i] <= state.compare.to && line.data[i] !== null) {
+        return [{ text: line.label(line.data[i]), x: u.valToPos(x[i], "x", true) - 6 * uPlot.pxRatio, y: u.valToPos(line.data[i], "y", true) - 4 * uPlot.pxRatio }];
+      }
+    }
+    return [];
+  });
+  for (const label of separateLabels(labels, 15 * uPlot.pxRatio)) canvasLabel(u, c, label.text, label.x, label.y);
+}
+
+function compareGrid() {
+  const extent = compareExtent();
+  const first = Math.ceil(extent.from / COMPARE_STEP) * COMPARE_STEP;
+  return Array.from({ length: Math.floor((extent.to - first) / COMPARE_STEP) + 1 }, (_, i) => first + i * COMPARE_STEP);
+}
+
+function compareLegend(p, entries) {
+  for (const { color, name, dashed } of entries) {
+    p.legend.append(el("span", {}, el("span", { class: dashed ? "line dashed" : "line", style: { color } }), name));
+  }
+}
+
+function perMissionToggle() {
+  return el("button", {
+    class: "btn", type: "button", "aria-pressed": String(state.compare.perMission),
+    onclick: () => {
+      state.compare.perMission = !state.compare.perMission;
+      update();
+    },
+  }, t("perMission"));
+}
+
+function compareTablePanel() {
+  const colors = palette();
+  const share = (c, v) => (v === null ? t("none") : `${fmtNum(v)} (${fmtPct((v / c.summary.total) * 100, 0)})`);
+  const mission = (m, value) => (m ? `${missionLabel(m)} · ${value}` : t("none"));
+  const rows = [
+    [t("cmpDay"), (c) => fmtEventDate(c.start, c.data.model.timeZone)],
+    [t("cmpMissions"), (c) => fmtNum(c.data.model.missions.length)],
+    [t("cmpTotal"), (c) => fmtNum(c.summary.total)],
+    [t("cmpPerMission"), (c) => fmtNum(c.summary.total / c.data.model.missions.length, 1)],
+    [t("cmpBefore"), (c) => share(c, c.summary.before)],
+    [t("cmpOnDay"), (c) => share(c, c.summary.onDay)],
+    [t("cmpAfter"), (c) => share(c, c.summary.after)],
+    [t("cmpPeak"), (c) => (c.summary.peak ? `${fmtRelHour(c.summary.peak.hour)} · ${fmtNum(c.summary.peak.added)}` : t("none"))],
+    [t("cmpRating"), (c) => fmtPct(c.summary.meanRating)],
+    [t("cmpLowest"), (c) => mission(c.summary.lowest[0], fmtPct(c.summary.lowest[0]?.rating, 0))],
+    [t("cmpSecondLowest"), (c) => mission(c.summary.lowest[1], fmtPct(c.summary.lowest[1]?.rating, 0))],
+    [t("cmpTop"), (c) => mission(c.summary.top, fmtNum(c.summary.top?.count))],
+  ];
+  const ordered = [...comparing].sort((a, b) => a.slot - b.slot);
+  const p = panel({
+    title: t("compareSummary"), info: t("compareSummaryInfo"),
+    inspect: () => ({ header: [t("cmpMetric"), ...ordered.map(eventName)], rows: rows.map(([label, value]) => [label, ...ordered.map(value)]) }),
+  });
+  const head = el("tr", {}, el("th", {}, t("cmpMetric")),
+    ordered.map((c) => el("th", {}, el("span", { class: "key-line", style: { color: colors.series[c.slot] } }), eventName(c))));
+  const body = rows.map(([label, value]) => el("tr", {}, el("th", { scope: "row" }, label), ordered.map((c) => el("td", {}, value(c)))));
+  p.body.append(el("div", { class: "table-wrap" }, el("table", { class: "compare" }, el("thead", {}, head), el("tbody", {}, body))));
+  return { root: p.root };
+}
+
+function compareTotalPanel(grid) {
+  const colors = palette();
+  const per = state.compare.perMission;
+  const format = (v) => fmtNum(v, per ? 1 : 0);
+  const lines = comparing.map((c) => {
+    const n = c.data.model.missions.length;
+    const values = resample(c.data.model.times, c.data.model.totalLine, grid.map((r) => c.start + r));
+    return { c, data: values.map((v) => (v === null ? null : per ? v / n : v)) };
+  });
+  const p = panel({
+    title: t(per ? "compareTotalPer" : "compareTotal"), info: t("compareTotalInfo"), actions: [perMissionToggle()],
+    inspect: () => ({
+      header: [t("colMdTime"), ...lines.map((l) => eventName(l.c))],
+      rows: grid.map((r, i) => [r, i]).filter(([r]) => r >= state.compare.from && r <= state.compare.to)
+        .map(([r, i]) => [fmtRel(r), ...lines.map((l) => (l.data[i] === null ? null : Number(l.data[i].toFixed(per ? 1 : 0))))]),
+    }),
+  });
+  compareLegend(p, lines.map((l) => ({ color: colors.series[l.c.slot], name: eventName(l.c) })));
+  return {
+    root: p.root,
+    mount: () => comparePlot(p.body, {
+      x: grid,
+      series: lines.map((l) => lineSeries(eventName(l.c), l.data, colors.series[l.c.slot], 2)),
+      yRange: (u, min, max) => [0, Math.max(per ? 1 : 10, max * 1.12)],
+      yFormat: format,
+      tooltipFor: (i) => ({
+        title: fmtRel(grid[i]),
+        rows: lines.filter((l) => l.data[i] !== null).map((l) => ({ color: colors.series[l.c.slot], value: format(l.data[i]), name: eventName(l.c) })),
+      }),
+      draw: (u, c) => endLabels(u, c, grid, lines.map((l) => ({ data: l.data, label: (v) => `${eventShortName(l.c)} ${format(v)}` }))),
+    }),
+  };
+}
+
+function compareHourlyPanel() {
+  const colors = palette();
+  const per = state.compare.perMission;
+  const format = (v) => fmtNum(v, per ? 1 : 0);
+  const hours = comparing.flatMap((c) => c.summary.hours.map((h) => h.hour));
+  const first = Math.min(...hours);
+  const grid = Array.from({ length: Math.max(...hours) - first + 1 }, (_, i) => first + i);
+  const x = grid.map((h) => h * HOUR + HOUR / 2);
+  const lines = comparing.map((c) => {
+    const byHour = new Map(c.summary.hours.map((h) => [h.hour, h.added]));
+    const n = c.data.model.missions.length;
+    return { c, data: grid.map((h) => (byHour.has(h) ? byHour.get(h) / (per ? n : 1) : null)) };
+  });
+  const p = panel({
+    title: t(per ? "compareHourlyPer" : "compareHourly"), info: t("compareHourlyInfo"), actions: [perMissionToggle()],
+    inspect: () => ({
+      header: [t("colMdHour"), ...lines.map((l) => eventName(l.c))],
+      rows: grid.map((h, i) => [h, i]).filter(([h]) => (h + 1) * HOUR > state.compare.from && h * HOUR <= state.compare.to)
+        .map(([h, i]) => [fmtRelHour(h), ...lines.map((l) => (l.data[i] === null ? null : Number(l.data[i].toFixed(per ? 2 : 0))))]),
+    }),
+  });
+  compareLegend(p, lines.map((l) => ({ color: colors.series[l.c.slot], name: eventName(l.c) })));
+  return {
+    root: p.root,
+    mount: () => comparePlot(p.body, {
+      x,
+      series: lines.map((l) => lineSeries(eventName(l.c), l.data, colors.series[l.c.slot], 2)),
+      yRange: (u, min, max) => [0, Math.max(per ? 1 : 10, max * 1.12)],
+      yFormat: format,
+      tooltipFor: (i) => ({
+        title: fmtRelHour(grid[i]),
+        rows: lines.filter((l) => l.data[i] !== null).map((l) => ({ color: colors.series[l.c.slot], value: format(l.data[i]), name: eventName(l.c) })),
+      }),
+    }),
+  };
+}
+
+// The two lowest-rated missions of each event: solid for the lowest, dashed for the second.
+function compareLowestPanel(grid, kind) {
+  const colors = palette();
+  const rating = kind === "rating";
+  const format = rating ? (v) => fmtPct(v, 0) : (v) => fmtNum(v);
+  const lines = comparing.flatMap((c) => c.summary.lowest.map((m, rank) => {
+    const series = (rating ? c.data.model.ratingLines : c.data.model.countLines)[m.k];
+    return {
+      c, m, rank,
+      name: `${eventShortName(c)} ${missionLabel(m)}`,
+      data: resample(c.data.model.times, series, grid.map((r) => c.start + r)),
+    };
+  }));
+  const p = panel({
+    title: t(rating ? "compareLowestRating" : "compareLowestCount"), info: t("compareLowestInfo"),
+    inspect: () => ({
+      header: [t("colMdTime"), ...lines.map((l) => l.name)],
+      rows: grid.map((r, i) => [r, i]).filter(([r]) => r >= state.compare.from && r <= state.compare.to)
+        .map(([r, i]) => [fmtRel(r), ...lines.map((l) => (l.data[i] === null ? null : Number(l.data[i].toFixed(rating ? 1 : 0))))]),
+    }),
+  });
+  compareLegend(p, lines.map((l) => ({ color: colors.series[l.c.slot], name: l.name, dashed: l.rank > 0 })));
+  return {
+    root: p.root,
+    mount: () => comparePlot(p.body, {
+      x: grid,
+      series: lines.map((l) => lineSeries(l.name, l.data, colors.series[l.c.slot], 2, false, l.rank > 0 ? [6, 4] : undefined)),
+      yRange: rating ? () => [0, 100] : (u, min, max) => [0, Math.max(10, max * 1.1)],
+      yFormat: format,
+      tooltipFor: (i) => ({
+        title: fmtRel(grid[i]),
+        rows: lines.filter((l) => l.data[i] !== null).sort((a, b) => b.data[i] - a.data[i])
+          .map((l) => ({ color: colors.series[l.c.slot], value: format(l.data[i]), name: l.name })),
+      }),
+      draw: (u, c) => endLabels(u, c, grid, lines.map((l) => ({
+        data: l.data, label: (v) => `${eventShortName(l.c)} #${String(l.m.order).padStart(2, "0")} ${format(v)}`,
+      }))),
+    }),
+  };
+}
+
+function renderCompare() {
+  startRender(() => t("compareTitle"), () => t("compareLede"), false);
+  const grid = compareGrid();
+  mountPanels([
+    compareTablePanel(),
+    compareTotalPanel(grid),
+    compareHourlyPanel(),
+    compareLowestPanel(grid, "rating"),
+    compareLowestPanel(grid, "count"),
+  ]);
+}
+
 // ---------- controls ----------
 
 function rangeControl() {
+  const md = current.missionDay;
   const presets = [
     { label: t("wholeEvent"), from: model.extent.from, to: model.extent.to },
+    ...(md && md.end > model.extent.from && md.start < model.extent.to
+      ? [{ label: t("mdDayPreset"), from: Math.max(md.start, model.extent.from), to: Math.min(md.end, model.extent.to) }]
+      : []),
     ...dayPresets(model.extent, model.timeZone).map((d) => ({ label: fmtDay(d.day), from: d.from, to: d.to })),
     ...[6, 12, 24].map((hours) => ({ label: t("last", { hours }), from: model.extent.to - hours * HOUR, to: model.extent.to })),
   ];
@@ -973,15 +1353,41 @@ function focusControl() {
     state.focus.length ? el("button", { class: "btn", type: "button", onclick: () => { state.focus = []; update(); } }, t("clearFocus")) : null);
 }
 
-// eventControl switches between published events; a new event starts with its own defaults.
+// eventControl switches between published events and the Mission Day comparison; a new view
+// starts with its own defaults.
 function eventControl() {
   if (events.length < 2) return null;
+  const compare = comparableEvents().length >= 2;
   return el("label", { class: "event-pick" }, el("span", { class: "muted" }, t("event")),
     el("select", {
       onchange: (event) => {
-        location.hash = new URLSearchParams({ event: event.target.value, lang: state.lang }).toString();
+        const value = event.target.value;
+        const params = value === "compare" ? { view: "compare", lang: state.lang } : { event: value, lang: state.lang };
+        location.hash = new URLSearchParams(params).toString();
       },
-    }, events.map((e) => el("option", { value: e.slug, selected: e.slug === current.entry.slug }, localized(e.name)))));
+    }, events.map((e) => el("option", { value: e.slug, selected: state.view === "event" && e.slug === current?.entry.slug }, localized(e.name))),
+    compare ? el("option", { value: "compare", selected: state.view === "compare" }, t("compareOption")) : null));
+}
+
+// compareControl lists the compared events with their colours, and adds or removes one.
+function compareControl() {
+  const colors = palette();
+  const chosen = [...state.compare.slots].sort((a, b) => a.slot - b.slot);
+  const chips = chosen.map((s) => {
+    const entry = events.find((e) => e.slug === s.slug);
+    return el("span", { class: "chip" },
+      el("span", { class: "key", style: { color: colors.series[s.slot] } }),
+      localized(entry.name),
+      chosen.length > 1 ? el("button", { type: "button", "aria-label": t("compareRemove", { name: localized(entry.name) }), onclick: () => toggleCompare(s.slug) }, "×") : null);
+  });
+  const others = comparableEvents().filter((e) => !chosen.some((s) => s.slug === e.slug));
+  const select = others.length ? el("select", {
+    "aria-label": t("compareAdd"),
+    onchange: (event) => {
+      if (event.target.value) toggleCompare(event.target.value);
+    },
+  }, el("option", { value: "" }, `+ ${t("compareAdd")}`), others.map((e) => el("option", { value: e.slug }, localized(e.name)))) : null;
+  return el("div", { class: "chips", title: t("compareHint") }, chips, select);
 }
 
 function effectiveTheme() {
@@ -991,11 +1397,13 @@ function effectiveTheme() {
 }
 
 function renderControls() {
+  const compare = state.view === "compare";
   const zoomOut = el("button", {
     class: "btn", type: "button", title: t("zoomHint"),
     onclick: () => {
-      const span = state.to - state.from;
-      setRange(state.from - span / 2, state.to + span / 2);
+      const [from, to] = compare ? [state.compare.from, state.compare.to] : [state.from, state.to];
+      const span = to - from;
+      (compare ? setCompareRange : setRange)(from - span / 2, to + span / 2);
     },
   }, "⊖ ", t("zoomOut"));
   const lang = el("button", { class: "btn", type: "button", onclick: () => { state.lang = state.lang === "zh" ? "en" : "zh"; update(); } }, t("language"));
@@ -1012,36 +1420,63 @@ function renderControls() {
       update();
     },
   }, effectiveTheme() === "dark" ? t("themeLight") : t("themeDark"));
-  const controls = [eventControl(), rangeControl(), zoomOut, el("span", { class: "hint" }, t("zoomHint")), focusControl(),
-    el("span", { class: "spacer" }), lang, theme];
+  const controls = compare
+    ? [eventControl(), compareControl(), zoomOut, el("span", { class: "hint" }, t("compareHint")), el("span", { class: "spacer" }), lang, theme]
+    : [eventControl(), rangeControl(), zoomOut, el("span", { class: "hint" }, t("zoomHint")), focusControl(),
+      el("span", { class: "spacer" }), lang, theme];
   document.getElementById("controls").replaceChildren(...controls.filter(Boolean));
 }
 
 // ---------- render ----------
 
 function update() {
-  writeHash();
-  render();
+  if (state.view === "compare") {
+    writeCompareHash();
+    renderCompare();
+  } else {
+    writeHash();
+    render();
+  }
 }
 
-function render() {
+// startRender clears the previous view and sets the page language and title.
+function startRender(title, lede, weatherCredit) {
   for (const cleanup of cleanups) cleanup();
   cleanups = [];
   hoveredPlot = null;
   hideTooltip();
   t = translator(state.lang);
   document.documentElement.lang = state.lang === "zh" ? "zh-CN" : "en";
-  const title = t("title", { event: localized(current.entry.name) });
-  document.title = title;
-  document.getElementById("title").textContent = title;
-  document.getElementById("lede").textContent =
-    `${t("subtitle", { n: model.missions.length })}${sentenceGap()}${t("times", { zone: model.timeZone, offset: offsetText() })}`;
-  const weatherCredit = hasWeather()
+  const heading = title();
+  document.title = heading;
+  document.getElementById("title").textContent = heading;
+  document.getElementById("lede").textContent = lede();
+  const credit = weatherCredit
     ? [el("a", { href: "https://weatherkit.apple.com/legal-attribution.html", rel: "noopener" }, t("weatherAttribution")), " · "]
     : [];
-  document.getElementById("footer").replaceChildren(t("footer"), " · ", ...weatherCredit,
+  document.getElementById("footer").replaceChildren(t("footer"), " · ", ...credit,
     el("a", { href: "https://github.com/szres/MDtrace-Data", rel: "noopener" }, t("sourceLink")));
   renderControls();
+}
+
+function mountPanels(panels) {
+  const grid = document.getElementById("grid");
+  grid.replaceChildren(...panels.map((p) => p.root));
+  for (const p of panels) p.mount?.();
+}
+
+function render() {
+  startRender(
+    () => t("title", { event: localized(current.entry.name) }),
+    () => {
+      const md = current.missionDay;
+      return [
+        t("subtitle", { n: model.missions.length }),
+        t("times", { zone: model.timeZone, offset: offsetText() }),
+        md ? t("mdLede", { day: fmtDay(md.start) }) : null,
+      ].filter(Boolean).join(sentenceGap());
+    },
+    hasWeather());
 
   const summary = summarize(model, state.from, state.to);
   const panels = [
@@ -1063,9 +1498,7 @@ function render() {
     tablePanel(summary),
     downloadsPanel(),
   ].filter(Boolean);
-  const grid = document.getElementById("grid");
-  grid.replaceChildren(...panels.map((p) => p.root));
-  for (const p of panels) p.mount?.();
+  mountPanels(panels);
 }
 
 function showError(error) {
@@ -1107,7 +1540,22 @@ async function loadEvent(entry) {
       missions: JSON.parse(raw.missions).missions,
     }),
     geo: geoRaw && { routes: JSON.parse(geoRaw.routes).routes, coastline: JSON.parse(geoRaw.coastline) },
+    missionDay: detail.missionDay ? missionDayRange(detail.timezone, detail.missionDay) : null,
   };
+}
+
+function missionDayRange(timeZone, day) {
+  const start = missionDayStart(timeZone, day);
+  return { start, end: missionDayEnd(timeZone, start) };
+}
+
+// load returns the event's data, fetching it once per page view.
+function load(entry) {
+  if (!loaded.has(entry.slug)) {
+    loaded.set(entry.slug, loadEvent(entry));
+    loaded.get(entry.slug).catch(() => loaded.delete(entry.slug));
+  }
+  return loaded.get(entry.slug);
 }
 
 // showEvent loads the event the URL names (once per page view) and draws it. A slower earlier
@@ -1116,22 +1564,43 @@ let shown = 0;
 async function showEvent() {
   const entry = hashEvent();
   const ticket = ++shown;
-  if (current?.entry.slug !== entry.slug) {
-    if (!loaded.has(entry.slug)) {
-      loaded.set(entry.slug, loadEvent(entry));
-      loaded.get(entry.slug).catch(() => loaded.delete(entry.slug));
-    }
-    if (current) document.getElementById("grid").replaceChildren(el("div", { class: "banner" }, t("loading")));
-    const next = await loaded.get(entry.slug);
+  if (current?.entry.slug !== entry.slug || state.view !== "event") {
+    if (!loaded.has(entry.slug)) document.getElementById("grid").replaceChildren(el("div", { class: "banner" }, t("loading")));
+    const next = await load(entry);
     if (ticket !== shown) return;
+    if (current?.entry.slug !== entry.slug) state.sort = { key: "order", dir: 1 };
     current = next;
     model = next.model;
-    state.sort = { key: "order", dir: 1 };
   }
+  state.view = "event";
   readHash();
   writeHash();
   render();
 }
+
+// showCompare loads the compared events and draws them aligned on their Mission Days.
+async function showCompare() {
+  const ticket = ++shown;
+  readCompareHash();
+  t = translator(state.lang);
+  if (state.compare.slots.length < 2) throw new Error(t("compareNone"));
+  const chosen = state.compare.slots.map((s) => ({ ...s, entry: events.find((e) => e.slug === s.slug) }));
+  if (chosen.some((c) => !loaded.has(c.slug))) {
+    document.getElementById("grid").replaceChildren(el("div", { class: "banner" }, t("loading")));
+  }
+  const data = await Promise.all(chosen.map((c) => load(c.entry)));
+  if (ticket !== shown) return;
+  state.view = "compare";
+  comparing = chosen.map((c, i) => {
+    if (!data[i].missionDay) throw new Error(`${eventDir(c.slug)}event.json has no missionDay`);
+    return { ...c, data: data[i], start: data[i].missionDay.start, summary: compareEvent(data[i].model, data[i].missionDay.start) };
+  });
+  clampCompareRange(state.compare.from, state.compare.to);
+  writeCompareHash();
+  renderCompare();
+}
+
+const showView = () => (hashWantsCompare() ? showCompare() : showEvent());
 
 async function main() {
   window.addEventListener("error", (event) => showError(event.error ?? event.message));
@@ -1141,11 +1610,11 @@ async function main() {
   status.textContent = t("loading");
   events = JSON.parse(await fetchText("events.json")).events;
   if (!Array.isArray(events) || events.length === 0) throw new Error("events.json lists no events");
-  await showEvent();
+  await showView();
   matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
-    if (!document.documentElement.dataset.theme) render();
+    if (!document.documentElement.dataset.theme) update();
   });
-  window.addEventListener("hashchange", () => showEvent().catch(showError));
+  window.addEventListener("hashchange", () => showView().catch(showError));
   document.documentElement.dataset.ready = "true";
 }
 

@@ -15,7 +15,11 @@ readings near the routes. The collector is [szres/MDtrace](https://github.com/sz
 The dashboard is plain HTML, CSS and JavaScript with no build step. Everything it shows is computed
 in your browser from the files below:
 
-- switch between events (the newest opens first; `#event=<slug>` links to one)
+- switch between events (the newest opens first; `#event=<slug>` links to one); the Mission Day
+  (00:00–23:59 local time) is shaded on every time chart and offered as a range preset
+- compare up to three Mission Days side by side (`#view=compare`): each event is aligned on its
+  Mission Day, with a summary table, total and hourly completions (optionally per mission) and the
+  two lowest-rated missions of each event
 - pick any time range: presets, a custom range, or drag across a chart
 - highlight up to three missions
 - open the table behind any panel and download it as CSV
@@ -26,15 +30,18 @@ in your browser from the files below:
 
 ```json
 {"events": [{"slug": "md2026-zhuhai", "name": {"en": "MD 2026 Zhuhai", "zh": "MD 2026 珠海"},
-  "timezone": "Asia/Shanghai", "start": "2026-11-06T08:52:46Z", "end": "2026-11-08T05:00:05Z",
-  "missions": 18, "geo": true}]}
+  "timezone": "Asia/Shanghai", "missionDay": "2026-11-07", "start": "2026-11-06T08:52:46Z",
+  "end": "2026-11-08T05:00:05Z", "missions": 18, "geo": true}]}
 ```
+
+`missionDay` is the date of the Mission Day, which runs from 00:00 to 23:59 in `timezone`; only
+events that name one take part in the comparison.
 
 Each event has its own folder, `events/<slug>/`:
 
 | File | Contents |
 |---|---|
-| `event.json` | Name, IANA time zone, weather point and, optionally, the map's zoom area |
+| `event.json` | Name, IANA time zone, Mission Day date, weather point and, optionally, the map's zoom area |
 | `data/snapshots.csv` | One row per mission per collection run |
 | `data/runs.csv` | One row per 5-minute collection run |
 | `data/failures.csv` | Mission readings that were skipped |
@@ -175,14 +182,15 @@ The dataset and dashboard are licensed under
 
 看板是纯 HTML、CSS 和 JavaScript，不需要构建。页面内容全部在浏览器中由上面列出的文件计算得出，你可以：
 
-- 切换活动（默认打开最新的一场；`#event=<slug>` 可直接链接到某场活动）
+- 切换活动（默认打开最新的一场；`#event=<slug>` 可直接链接到某场活动）；每张时间图都用灰底标出 Mission Day（当地时间 00:00–23:59），时间范围里也有"MD 当天"选项
+- 横向对比最多 3 场 Mission Day（`#view=compare`）：各场按 MD 当天对齐，包含并列对比表、累计与每小时完成数（可按任务平均），以及每场评分最低的两个任务
 - 选择任意时间范围：预设、自定义范围，或在图上拖动
 - 高亮最多 3 个任务
 - 查看任意面板背后的数据表并下载 CSV
 
 **文件与字段**见上方英文表格，要点如下：
 
-- `events.json` 按时间从新到旧列出所有活动；每场活动的文件在 `events/<slug>/` 下，`event.json` 记录名称、时区、天气位置和地图的放大区域。
+- `events.json` 按时间从新到旧列出所有活动；每场活动的文件在 `events/<slug>/` 下，`event.json` 记录名称、时区、Mission Day 日期（`missionDay`，当地时间 00:00–23:59）、天气位置和地图的放大区域。只有填了 `missionDay` 的活动会出现在横向对比中。
 - 所有时间戳均为 UTC（ISO 8601）。看板按活动所在时区显示（珠海为 UTC+8）。
 - `completed_count`：累计的独立完成特工数。
 - `rating_e6 / 10000`：好评百分比。首个评分出现前为 0。

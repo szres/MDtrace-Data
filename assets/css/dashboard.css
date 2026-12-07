@@ -15,6 +15,7 @@
   --series-2: #eb6834;
   --series-3: #1baf7a;
   --context: rgba(82, 81, 78, 0.28);
+  --band: rgba(11, 11, 11, 0.05);
   --seq-100: #cde2fb; --seq-200: #9ec5f4; --seq-300: #6da7ec; --seq-400: #3987e5;
   --seq-500: #256abf; --seq-600: #184f95; --seq-700: #0d366b;
   --good: #0ca30c;
@@ -39,6 +40,7 @@
     --series-2: #d95926;
     --series-3: #199e70;
     --context: rgba(195, 194, 183, 0.22);
+    --band: rgba(255, 255, 255, 0.06);
     /* On a dark surface magnitude reads as brightness, so the ramp runs dark to light. */
     --seq-100: #184f95; --seq-200: #256abf; --seq-300: #3987e5; --seq-400: #6da7ec;
     --seq-500: #9ec5f4; --seq-600: #cde2fb; --seq-700: #e8f1fd;
@@ -60,6 +62,7 @@
   --series-2: #d95926;
   --series-3: #199e70;
   --context: rgba(195, 194, 183, 0.22);
+  --band: rgba(255, 255, 255, 0.06);
   --seq-100: #184f95; --seq-200: #256abf; --seq-300: #3987e5; --seq-400: #6da7ec;
   --seq-500: #9ec5f4; --seq-600: #cde2fb; --seq-700: #e8f1fd;
 }
@@ -196,6 +199,10 @@ th button:focus-visible, tr[tabindex]:focus-visible, .seg button:focus-visible {
 .panel .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; padding: 0 12px 10px; font-size: 12px; color: var(--ink-2); }
 .panel .legend span { display: inline-flex; align-items: center; gap: 6px; }
 .legend .line { width: 16px; border-top: 2px solid currentColor; }
+.legend .line.dashed { border-top-style: dashed; }
+.key-line { display: inline-block; width: 14px; border-top: 2px solid currentColor; vertical-align: middle; margin-right: 6px; }
+table.compare tbody th { color: var(--ink-2); font-weight: 600; position: static; }
+.btn[aria-pressed="true"] { background: var(--hover); border-color: var(--axis); font-weight: 600; }
 .legend .swatch { width: 10px; height: 10px; border-radius: 2px; }
 .legend .ramp { width: 96px; height: 10px; border-radius: 2px; }
 

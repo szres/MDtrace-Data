@@ -4,14 +4,18 @@ import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
   buildModel,
+  compareEvent,
   dayPresets,
   fromWallClock,
   indexAtOrBefore,
   localHourStart,
   localMidnight,
+  missionDayEnd,
+  missionDayStart,
   offsetLabel,
   parseCSV,
   refreshPoints,
+  resample,
   runStatus,
   summarize,
   toCSV,
@@ -90,7 +94,9 @@ test("refreshPoints joins the readings where Intel's cached counters changed", (
   assert.deepEqual(refreshPoints([], []), []);
 });
 
-test("buildModel draws counts, ratings and the total through refresh points", () => {
+// Runs every 5 minutes from 01:00 UTC: mission a refreshes hourly (0, 10, 20; rated 90% from the
+// first refresh), mission b holds 3 completions and is never rated.
+function staircaseModel() {
   const t0 = Date.parse("2026-11-07T01:00:00Z");
   const iso = (i) => new Date(t0 + i * 300_000).toISOString();
   const runs = Array.from({ length: 25 }, (_, i) => run(i + 1, iso(i)));
@@ -98,7 +104,11 @@ test("buildModel draws counts, ratings and the total through refresh points", ()
     snap(i + 1, "a", i < 12 ? 0 : i < 24 ? 10 : 20, i < 12 ? 0 : 900000),
     snap(i + 1, "b", 3),
   ]);
-  const m = buildModel({ timeZone: "Asia/Shanghai", missions, runs, snapshots });
+  return buildModel({ timeZone: "Asia/Shanghai", missions, runs, snapshots });
+}
+
+test("buildModel draws counts, ratings and the total through refresh points", () => {
+  const m = staircaseModel();
   const only = (n, entries) => Array.from({ length: n }, (_, i) => (i in entries ? entries[i] : null));
   assert.deepEqual(m.countLines[0], only(25, { 0: 0, 12: 10, 24: 20 }));
   assert.deepEqual(m.ratingLines[0], only(25, { 12: 90, 24: 90 }));
@@ -107,6 +117,38 @@ test("buildModel draws counts, ratings and the total through refresh points", ()
   assert.equal(m.totalLine[18], 18);
   assert.equal(m.total[18], 13, "the readings themselves are unchanged");
   assert.equal(m.totalLine[24], m.total[24]);
+});
+
+test("a Mission Day runs from local midnight to the next", () => {
+  assert.equal(missionDayStart("Asia/Shanghai", "2026-12-06"), Date.parse("2026-12-05T16:00:00Z") / 1000);
+  const ny = missionDayStart("America/New_York", "2026-11-01");
+  assert.equal(ny, Date.parse("2026-11-01T04:00:00Z") / 1000);
+  assert.equal(missionDayEnd("America/New_York", ny) - ny, 25 * 3600, "daylight saving ends that day");
+  for (const bad of ["2026-11-31", "6 Dec 2026", "", undefined]) {
+    assert.throws(() => missionDayStart("Asia/Shanghai", bad), /invalid Mission Day/);
+  }
+});
+
+test("resample interpolates between readings and holds the last one", () => {
+  const times = [0, 100, 200, 300];
+  assert.deepEqual(resample(times, [null, 10, null, 30], [-1, 0, 100, 150, 200, 300, 301]), [null, null, 10, 15, 20, 30, null]);
+  assert.deepEqual(resample([0, 10, 20], [5, null, null], [15, 20]), [5, 5]);
+  assert.deepEqual(resample(times, [null, null, null, null], [100]), [null]);
+});
+
+test("compareEvent splits completions around the Mission Day", () => {
+  const m = staircaseModel();
+  const start = Date.parse("2026-11-07T02:00:00Z") / 1000; // the hour mission a first refreshed
+  const c = compareEvent(m, start);
+  assert.equal(c.end, Date.parse("2026-11-07T16:00:00Z") / 1000, "the next local midnight");
+  assert.deepEqual([c.total, c.before, c.onDay, c.after], [23, 13, 10, 0]);
+  assert.equal(c.peak.hour, 0);
+  assert.equal(c.peak.added, 10);
+  assert.equal(c.meanRating, 90);
+  assert.deepEqual(c.lowest.map((x) => [x.guid, x.rating]), [["a", 90]], "an unrated mission is not among the lowest");
+  assert.equal(c.top.guid, "a");
+  const early = compareEvent(m, Date.parse("2026-11-06T16:00:00Z") / 1000);
+  assert.deepEqual([early.before, early.onDay], [null, null], "a day that starts before the readings has no split");
 });
 
 test("hourly completions fill empty hours", () => {
